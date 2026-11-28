@@ -2,6 +2,10 @@
 
 This Rust crate is developing a verified model of Chord ring maintenance. Use Pamela Zave’s corrected Chord specification for protocol semantics, IronFleet for the refinement approach, and Verus for specifications and machine-checked proofs.
 
+## Project assumptions
+
+Keep the assumptions file up to date in the same change whenever a model, proof, or implementation introduces, changes, or removes an assumption. State what must hold, why it matters, and where it is encoded or relied on. [Project assumptions](ASSUMPTIONS.md)
+
 ## Chord protocol
 
 - Chord maps a key to the first live node at or clockwise after its identifier on a circular identifier space. Finger tables speed up lookup. Successor lists provide fallback when immediate successors fail, and predecessor pointers help repair the ring. [Original Chord paper](https://pdos.csail.mit.edu/archive/6.824-2012/papers/stoica-chord.pdf)
@@ -15,12 +19,11 @@ IronFleet starts with an abstract system specification, then defines a distribut
 
 | File | Current role |
 | --- | --- |
-| [`src/hosts.rs`](src/hosts.rs) | Relational host model with ring positions, successor lists, packet types, and a `Host::step` predicate over state and packets. |
-| [`src/hosts_tla.rs`](src/hosts_tla.rs) | Host-local `verus-tla` model. `HostInput` selects a move, `host_result` gives the next state and optional sent packet for an enabled action, and `Host::step` relates the action to packet I/O. `temporal_spec` starts with a non-live host and permits stuttering under a fixed host-map snapshot. |
+| [`src/hosts.rs`](src/hosts.rs) | Relational host model with ring positions, successor lists, request sequencing, and a `Host::step` predicate over state and packets. |
 | [`src/system.rs`](src/system.rs) | Early system-specification sketch with a ghost history. |
-| [`src/lib.rs`](src/lib.rs) | Crate root that declares the three modules. |
+| [`src/lib.rs`](src/lib.rs) | Crate root that declares the host and system modules. |
 
-When changing shared host semantics, inspect the corresponding action and proofs in both host models. Use the existing wraparound and rectify-dispatch proofs as examples. Keep claims scoped to the model being verified. The host-local temporal spec allows an idle execution, so eventual ring convergence requires a system-level model and progress assumptions.
+When changing host semantics, inspect the corresponding `Host::step` cases and proofs. Use the existing wraparound, rectify-dispatch, and request-sequence proofs as examples. Keep claims scoped to the model being verified. Eventual ring convergence requires a system-level model and progress assumptions.
 
 ## Verus workflow
 

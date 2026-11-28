@@ -2,7 +2,6 @@
 
 use vstd::prelude::*;
 mod hosts;
-mod hosts_tla;
 mod system;
 
 verus! {

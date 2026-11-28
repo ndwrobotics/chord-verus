@@ -51,13 +51,13 @@ pub open(crate) spec fn between(p1: RingPosition, p2: RingPosition, p3: RingPosi
 
 pub enum Message {
     Empty,
-    StabilizeFromSuccessorReq,
-    StabilizeFromSuccessorReply{succ_list: Seq<HostID>, prdc: HostID},
-    StabilizeFromPredecessorReq,
-    StabilizeFromPredecessorReply{succ_list: Seq<HostID>},
+    StabilizeFromSuccessorReq { request_id: nat },
+    StabilizeFromSuccessorReply { request_id: nat, succ_list: Seq<HostID>, prdc: HostID },
+    StabilizeFromPredecessorReq { request_id: nat },
+    StabilizeFromPredecessorReply { request_id: nat, succ_list: Seq<HostID> },
     RectifyTrigger,
-    RectifyRequest { candidate: HostID },
-    RectifyResponse { candidate: HostID },
+    RectifyRequest { request_id: nat, candidate: HostID },
+    RectifyResponse { request_id: nat, candidate: HostID },
 }
 
 impl Message {
@@ -85,6 +85,10 @@ pub struct Host {
     is_live: bool,
     successors: Seq<HostID>,
     predecessor: HostID,
+    /// The destination and message of an outstanding request.
+    pending_request: Option<(HostID, Message)>,
+    /// The next request ID for this host, including across failure and rejoin.
+    next_request_id: nat,
 }
 
 impl Host {
@@ -115,24 +119,31 @@ impl Host {
 
     spec fn init(&self) -> bool {
         //TODO
-        self.is_live == false
+        !self.is_live && self.pending_request.is_none() && self.next_request_id == 0
     }
 
     spec fn join(
+        &self,
         hosts: Map<HostID, Host>,
         contact: HostID,
         id: HostID,
         is_live: bool,
     ) -> Option<Self> {
         // TODO: Decide whether to require predecessor < id < successors[0] on the ring.
-        match hosts.get(contact) {
-            Some(host) => Some(Self {
-                id,
-                is_live,
-                successors: host.successors,
-                predecessor: host.predecessor,
-            }),
-            None => None,
+        if self.is_live || id != self.id {
+            None
+        } else {
+            match hosts.get(contact) {
+                Some(host) => Some(Self {
+                    id,
+                    is_live,
+                    successors: host.successors,
+                    predecessor: host.predecessor,
+                    pending_request: None,
+                    next_request_id: self.next_request_id,
+                }),
+                None => None,
+            }
         }
     }
 
@@ -143,6 +154,7 @@ impl Host {
     ) -> Option<Self> {
         let next = Self {
             is_live: false,
+            pending_request: None,
             ..*self
         };
         if next.valid_successors(hosts) {
@@ -152,13 +164,21 @@ impl Host {
         }
     }
 
-    spec fn stabilize_from_successor_req(&self) -> Option<Packet> {
-        if self.is_live && self.successors.len() > 0 {
-            Some(Packet {
-                src: self.id,
-                dst: self.successors[0],
-                msg: Message::StabilizeFromSuccessorReq,
-            })
+    spec fn send_request(&self, dst: HostID, msg: Message) -> (Self, Option<Packet>) {
+        let next = Self {
+            pending_request: Some((dst, msg)),
+            next_request_id: self.next_request_id + 1,
+            ..*self
+        };
+        (next, Some(Packet { src: self.id, dst, msg }))
+    }
+
+    spec fn stabilize_from_successor_req(&self) -> Option<(Self, Option<Packet>)> {
+        if self.is_live && self.pending_request.is_none() && self.successors.len() > 0 {
+            Some(self.send_request(
+                self.successors[0],
+                Message::StabilizeFromSuccessorReq { request_id: self.next_request_id },
+            ))
         } else {
             None
         }
@@ -168,12 +188,14 @@ impl Host {
         &self,
         src: HostID,
         dst: HostID,
+        request_id: nat,
     ) -> Option<Packet> {
         if self.is_live && dst == self.id {
             Some(Packet {
                 src: self.id,
                 dst: src,
                 msg: Message::StabilizeFromSuccessorReply {
+                    request_id,
                     succ_list: self.successors,
                     prdc: self.predecessor,
                 },
@@ -188,27 +210,70 @@ impl Host {
         &self,
         src: HostID,
         dst: HostID,
+        request_id: nat,
         succ_list: Seq<HostID>,
         prdc: HostID,
     ) -> Option<(Self, Option<Packet>)> {
         if self.is_live && dst == self.id
             && self.successors.len() > 0 && src == self.successors[0]
             && succ_list.len() == K
+            && self.pending_request == Some((src, Message::StabilizeFromSuccessorReq { request_id }))
         {
             let next = Self {
                 successors: seq![src] + succ_list.take((K - 1) as int),
+                pending_request: None,
                 ..*self
             };
-            let sent = if between(self.id.position(), prdc.position(), src.position()) {
-                Packet {
-                    src: self.id,
-                    dst: prdc,
-                    msg: Message::StabilizeFromPredecessorReq,
-                }
+            if between(self.id.position(), prdc.position(), src.position()) {
+                Some(next.send_request(
+                    prdc,
+                    Message::StabilizeFromPredecessorReq { request_id: next.next_request_id },
+                ))
             } else {
-                Packet { src: self.id, dst: src, msg: Message::RectifyTrigger }
+                Some((next, Some(Packet {
+                    src: self.id,
+                    dst: src,
+                    msg: Message::RectifyTrigger,
+                })))
+            }
+        } else {
+            None
+        }
+    }
+
+    spec fn stabilize_from_predecessor_response(
+        &self,
+        src: HostID,
+        dst: HostID,
+        request_id: nat,
+    ) -> Option<Packet> {
+        if self.is_live && dst == self.id {
+            Some(Packet {
+                src: self.id,
+                dst: src,
+                msg: Message::StabilizeFromPredecessorReply { request_id, succ_list: self.successors },
+            })
+        } else {
+            None
+        }
+    }
+
+    spec fn stabilize_from_predecessor_update(
+        &self,
+        src: HostID,
+        dst: HostID,
+        request_id: nat,
+        succ_list: Seq<HostID>,
+    ) -> Option<(Self, Option<Packet>)> {
+        if self.is_live && dst == self.id && succ_list.len() == K
+            && self.pending_request == Some((src, Message::StabilizeFromPredecessorReq { request_id }))
+        {
+            let next = Self {
+                successors: seq![src] + succ_list.take((K - 1) as int),
+                pending_request: None,
+                ..*self
             };
-            Some((next, Some(sent)))
+            Some((next, Some(Packet { src: self.id, dst: src, msg: Message::RectifyTrigger })))
         } else {
             None
         }
@@ -218,13 +283,12 @@ impl Host {
         &self,
         candidate: HostID,
         dst: HostID,
-    ) -> Option<Packet> {
-        if self.is_live && dst == self.id {
-            Some(Packet {
-                src: self.id,
-                dst: self.predecessor,
-                msg: Message::RectifyRequest { candidate },
-            })
+    ) -> Option<(Self, Option<Packet>)> {
+        if self.is_live && dst == self.id && self.pending_request.is_none() {
+            Some(self.send_request(
+                self.predecessor,
+                Message::RectifyRequest { request_id: self.next_request_id, candidate },
+            ))
         } else {
             None
         }
@@ -234,10 +298,11 @@ impl Host {
         &self,
         src: HostID,
         dst: HostID,
+        request_id: nat,
         candidate: HostID,
     ) -> Option<Packet> {
         if self.is_live && dst == self.id {
-            Some(Packet { src: self.id, dst: src, msg: Message::RectifyResponse { candidate } })
+            Some(Packet { src: self.id, dst: src, msg: Message::RectifyResponse { request_id, candidate } })
         } else {
             None
         }
@@ -248,14 +313,18 @@ impl Host {
         &self,
         src: HostID,
         dst: HostID,
+        request_id: nat,
         candidate: HostID,
     ) -> Option<Self> {
-        if self.is_live && dst == self.id && src == self.predecessor {
-            if between(self.predecessor.position(), candidate.position(), self.id.position()) {
-                Some(Self { predecessor: candidate, ..*self })
+        if self.is_live && dst == self.id && src == self.predecessor
+            && self.pending_request == Some((src, Message::RectifyRequest { request_id, candidate }))
+        {
+            let predecessor = if between(self.predecessor.position(), candidate.position(), self.id.position()) {
+                candidate
             } else {
-                Some(*self)
-            }
+                self.predecessor
+            };
+            Some(Self { predecessor, pending_request: None, ..*self })
         } else {
             None
         }
@@ -273,36 +342,61 @@ impl Host {
             (None, None) => {
                 prev.fail(hosts, *self) == Some(*self)
                     || (exists |contact: HostID|
-                        #[trigger] Self::join(hosts, contact, self.id, self.is_live) == Some(*self))
+                        #[trigger] prev.join(hosts, contact, self.id, self.is_live) == Some(*self))
             },
             (None, Some(packet)) => {
-                self.eq(prev) && prev.stabilize_from_successor_req() == Some(packet)
+                prev.stabilize_from_successor_req() == Some((*self, Some(packet)))
             },
             (Some(Packet { src, dst, msg }), _) => match msg {
-                Message::StabilizeFromSuccessorReq => {
+                Message::StabilizeFromSuccessorReq { request_id } => {
                     self.eq(prev) && sent.is_some()
-                        && prev.stabilize_from_successor_response(src, dst) == sent
+                        && prev.stabilize_from_successor_response(src, dst, request_id) == sent
                 },
-                Message::StabilizeFromSuccessorReply { succ_list, prdc } => {
-                    prev.stabilize_from_successor_update(src, dst, succ_list, prdc)
+                Message::StabilizeFromSuccessorReply { request_id, succ_list, prdc } => {
+                    prev.stabilize_from_successor_update(src, dst, request_id, succ_list, prdc)
+                        == Some((*self, sent))
+                },
+                Message::StabilizeFromPredecessorReq { request_id } => {
+                    self.eq(prev) && sent.is_some()
+                        && prev.stabilize_from_predecessor_response(src, dst, request_id) == sent
+                },
+                Message::StabilizeFromPredecessorReply { request_id, succ_list } => {
+                    prev.stabilize_from_predecessor_update(src, dst, request_id, succ_list)
                         == Some((*self, sent))
                 },
                 Message::RectifyTrigger => {
-                    self.eq(prev) && sent.is_some()
-                        && prev.rectification_request(src, dst) == sent
+                    prev.rectification_request(src, dst) == Some((*self, sent))
                 },
-                Message::RectifyRequest { candidate } => {
+                Message::RectifyRequest { request_id, candidate } => {
                     self.eq(prev) && sent.is_some()
-                        && prev.rectification_response(src, dst, candidate) == sent
+                        && prev.rectification_response(src, dst, request_id, candidate) == sent
                 },
-                Message::RectifyResponse { candidate } => {
-                    sent.is_none() && prev.rectification_update(src, dst, candidate) == Some(*self)
+                Message::RectifyResponse { request_id, candidate } => {
+                    sent.is_none() && prev.rectification_update(src, dst, request_id, candidate)
+                        == Some(*self)
                 },
                 _ => false,
             },
         }
     }
 
+}
+
+proof fn host_step_preserves_request_sequence(
+    prev: Host,
+    next: Host,
+    hosts: Map<HostID, Host>,
+    received: Option<Packet>,
+    sent: Option<Packet>,
+)
+    requires next.step(&prev, hosts, received, sent),
+    ensures next.id == prev.id, next.next_request_id >= prev.next_request_id,
+{
+    if received.is_none() && sent.is_none() && prev.fail(hosts, next) != Some(next) {
+        let contact = choose |contact: HostID|
+            prev.join(hosts, contact, next.id, next.is_live) == Some(next);
+        assert(prev.join(hosts, contact, next.id, next.is_live) == Some(next));
+    }
 }
 
 proof fn stabilize_from_successor_across_wraparound() {
@@ -316,19 +410,25 @@ proof fn stabilize_from_successor_across_wraparound() {
         is_live: true,
         successors: seq![first, third, last],
         predecessor: last,
+        pending_request: None,
+        next_request_id: 0,
     };
     let successor = Host {
         id: first,
         is_live: true,
         successors: seq![second, third, last],
         predecessor: candidate,
+        pending_request: None,
+        next_request_id: 0,
     };
 
-    let request = host.stabilize_from_successor_req().unwrap();
-    let reply = successor.stabilize_from_successor_response(request.src, request.dst).unwrap();
+    let (waiting, sent) = host.stabilize_from_successor_req().unwrap();
+    let request = sent.unwrap();
+    let reply = successor.stabilize_from_successor_response(request.src, request.dst, 0).unwrap();
+    assert(waiting.step(&host, Map::empty(), None, Some(request)));
     assert(successor.step(&successor, Map::empty(), Some(request), Some(reply)));
-    let (next, sent) = host.stabilize_from_successor_update(
-        reply.src, reply.dst, successor.successors, successor.predecessor,
+    let (next, sent) = waiting.stabilize_from_successor_update(
+        reply.src, reply.dst, 0, successor.successors, successor.predecessor,
     ).unwrap();
 
     assert(next.successors =~= seq![first, second, third]);
@@ -337,41 +437,77 @@ proof fn stabilize_from_successor_across_wraparound() {
     assert(sent == Some(Packet {
         src: host.id,
         dst: candidate,
-        msg: Message::StabilizeFromPredecessorReq,
+        msg: Message::StabilizeFromPredecessorReq { request_id: 1 },
     }));
-    assert(next.step(&host, Map::empty(), Some(reply), sent));
+    assert(next.step(&waiting, Map::empty(), Some(reply), sent));
+    assert(next.pending_request == Some((candidate, sent.unwrap().msg)));
+
+    let closer = Host { id: candidate, successors: seq![first, second, third], ..successor };
+    let follow_up = sent.unwrap();
+    let reply = closer.stabilize_from_predecessor_response(
+        follow_up.src, follow_up.dst, 1,
+    ).unwrap();
+    assert(closer.step(&closer, Map::empty(), Some(follow_up), Some(reply)));
+    let (stabilized, notification) = next.stabilize_from_predecessor_update(
+        reply.src, reply.dst, 1, closer.successors,
+    ).unwrap();
+    assert(stabilized.successors =~= seq![candidate, first, second]);
+    assert(stabilized.pending_request.is_none());
+    let trigger = Packet { src: host.id, dst: candidate, msg: Message::RectifyTrigger };
+    assert(notification == Some(trigger));
+    assert(stabilized.step(&next, Map::empty(), Some(reply), Some(trigger)));
 
     let successor = Host { predecessor: host.id, ..successor };
-    let reply = successor.stabilize_from_successor_response(request.src, request.dst).unwrap();
+    let reply = successor.stabilize_from_successor_response(request.src, request.dst, 0).unwrap();
     let trigger = Packet { src: host.id, dst: successor.id, msg: Message::RectifyTrigger };
-    assert(next.step(&host, Map::empty(), Some(reply), Some(trigger)));
+    let idle = Host { successors: next.successors, pending_request: None, ..waiting };
+    assert(idle.step(&waiting, Map::empty(), Some(reply), Some(trigger)));
+
+    let (waiting_again, sent_again) = idle.stabilize_from_successor_req().unwrap();
+    let request_again = sent_again.unwrap();
+    assert(waiting_again.step(&idle, Map::empty(), None, Some(request_again)));
+    assert(request_again.msg == (Message::StabilizeFromSuccessorReq { request_id: 1 }));
+    assert forall |following: Host, outgoing: Option<Packet>|
+        !following.step(&waiting_again, Map::empty(), Some(reply), outgoing) by {};
+    let reply_again = successor.stabilize_from_successor_response(
+        request_again.src, request_again.dst, 1,
+    ).unwrap();
+    let idle_again = Host { pending_request: None, ..waiting_again };
+    assert(idle_again.step(&waiting_again, Map::empty(), Some(reply_again), Some(trigger)));
 }
 
 proof fn rectify_dispatch(host: Host, predecessor: Host, candidate: HostID)
     requires
         host.is_live,
         predecessor.is_live,
+        host.pending_request.is_none(),
         host.predecessor == predecessor.id,
 {
     let trigger = Packet { src: candidate, dst: host.id, msg: Message::RectifyTrigger };
     let request = Packet {
         src: host.id,
         dst: predecessor.id,
-        msg: Message::RectifyRequest { candidate },
+        msg: Message::RectifyRequest { request_id: host.next_request_id, candidate },
+    };
+    let waiting = Host {
+        pending_request: Some((request.dst, request.msg)),
+        next_request_id: host.next_request_id + 1,
+        ..host
     };
     let response = Packet {
         src: predecessor.id,
         dst: host.id,
-        msg: Message::RectifyResponse { candidate },
+        msg: Message::RectifyResponse { request_id: host.next_request_id, candidate },
     };
-    let next = if between(predecessor.id.position(), candidate.position(), host.id.position()) {
-        Host { predecessor: candidate, ..host }
+    let predecessor_id = if between(predecessor.id.position(), candidate.position(), host.id.position()) {
+        candidate
     } else {
-        host
+        host.predecessor
     };
-    assert(host.step(&host, Map::empty(), Some(trigger), Some(request)));
+    let next = Host { predecessor: predecessor_id, pending_request: None, ..waiting };
+    assert(waiting.step(&host, Map::empty(), Some(trigger), Some(request)));
     assert(predecessor.step(&predecessor, Map::empty(), Some(request), Some(response)));
-    assert(next.step(&host, Map::empty(), Some(response), None));
+    assert(next.step(&waiting, Map::empty(), Some(response), None));
     let old_position = predecessor.id.position().value;
     let candidate_position = candidate.position().value;
     let host_position = host.id.position().value;
@@ -381,11 +517,9 @@ proof fn rectify_dispatch(host: Host, predecessor: Host, candidate: HostID)
         assert(next.predecessor == candidate);
     }
     if candidate_position == old_position || candidate_position == host_position {
-        assert(next == host);
+        assert(next.predecessor == host.predecessor);
     }
-    if next.predecessor != predecessor.id {
-        assert(!next.step(&next, Map::empty(), Some(response), None));
-    }
+    assert(!next.step(&next, Map::empty(), Some(response), None));
     assert(!host.step(&host, Map::empty(), Some(trigger), None));
     assert(!predecessor.step(&predecessor, Map::empty(), Some(request), None));
 }
