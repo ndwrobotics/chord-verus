@@ -1,18 +1,63 @@
-use vstd::prelude::*;
 use crate::hosts::*;
+use vstd::prelude::*;
 
-verus!{
+#[cfg(verus_keep_ghost)]
+mod invariant;
+#[cfg(verus_keep_ghost)]
+mod proofs;
 
-ghost struct SpecState<'a> {
-    history: Seq<&'a HostState>
+verus! {
+
+
+ghost struct SpecState {
+    host_states: Map<HostID, HostState>,
+    network: Set<Packet>
 }
 
-spec fn spec_init(s: SpecState) -> bool{
-    s.history.len() == 1
+impl SpecState {
+
+    spec fn init(self) -> bool {
+        self.host_states.len() == R + 1 // TODO validate host states and check that all hosts are principals
+        && self.network.is_empty()
+    }
+
+    spec fn next(self, prev: SpecState) -> bool {
+        // Register a host that is absent from the pre-state.
+        (exists |id: HostID| {
+            !prev.host_states.contains_key(id) && self.host_states.contains_key(id) && {
+                let new_host = self.host_states.index(id);
+                new_host.id() == id
+                    && new_host.init()
+                    && self.host_states == prev.host_states.insert(id, new_host)
+                    && self.network == prev.network
+            }
+        })
+        // Apply the transition to the host stored under the same ID in both maps.
+        || (exists |id: HostID, received_packet: Option<Packet>, sent_packet: Option<Packet>| {
+            prev.host_states.contains_key(id) && self.host_states.contains_key(id) && {
+                let new_host = self.host_states.index(id);
+                new_host.id() == id
+                    && #[trigger] self.host_states.index(id).step(
+                        &prev.host_states.index(id), prev.host_states, received_packet, sent_packet,
+                    )
+                    && self.host_states == prev.host_states.insert(id, new_host)
+                    // Add sent packets to the network and receive only packets already present.
+                    && self.network == match sent_packet {
+                        Some(packet) => prev.network.insert(packet),
+                        None => prev.network,
+                    }
+                    && match received_packet {
+                        Some(packet) => prev.network.contains(packet),
+                        None => true,
+                    }
+            }
+        })
+        // Stutter (no state change)
+        || self == prev
+    }
+
 }
 
-spec fn spec_next(s_old: SpecState, s_new: SpecState) -> bool{
-    exists |actor: HostState| s_new.history == s_old.history.push(&actor)
-}
+type SystemExecution = spec_fn(nat) -> SpecState;
 
 }

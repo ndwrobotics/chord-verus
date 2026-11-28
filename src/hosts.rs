@@ -7,8 +7,8 @@ verus! {
 
 
 // TODO move params
-pub const K: usize = 3;
-pub const M: u64 = 63;
+pub const R: usize = 3; // Successor list length
+pub const M: u64 = 63; // Bit length of ring positions
 
 
 pub struct RingPosition {
@@ -96,13 +96,25 @@ pub struct HostState {
 
 impl HostState {
 
+    pub(crate) closed spec fn id(&self) -> HostID {
+        self.id
+    }
+
+    pub(crate) closed spec fn is_live(&self) -> bool {
+        self.is_live
+    }
+
+    pub(crate) closed spec fn successors(&self) -> Seq<HostID> {
+        self.successors
+    }
+
     /// Compares the full host state, including the order of successors.
     pub open spec fn eq(&self, other: &Self) -> bool {
         *self == *other
     }
 
     spec fn valid_successors(&self, hosts: Map<HostID, HostState>) -> bool {
-        self.successors.len() == K
+        self.successors.len() == R
             && self.successors.no_duplicates()
             && exists |id: HostID| {
                 self.successors.contains(id) && match hosts.get(id) {
@@ -120,32 +132,29 @@ impl HostState {
             // TODO existence of a live host can probably be proven elsewhere as a lemma
     }
 
-    spec fn init(&self) -> bool {
+    pub(crate) closed spec fn init(&self) -> bool {
         //TODO
         !self.is_live && self.pending_request.is_none() && self.next_request_id == 0
     }
 
-    spec fn join(
-        &self,
-        hosts: Map<HostID, HostState>,
-        contact: HostID,
-        id: HostID,
-        is_live: bool,
-    ) -> Option<Self> {
-        // TODO: Decide whether to require predecessor < id < successors[0] on the ring.
-        if self.is_live || id != self.id {
+    spec fn join(&self, hosts_before: Map<HostID, HostState>, contact: HostID) -> Option<Self> {
+        if self.is_live {
             None
         } else {
-            match hosts.get(contact) {
-                Some(host) => Some(Self {
-                    id,
-                    is_live,
+            match hosts_before.get(contact) {
+                Some(host)
+                    if host.id == contact
+                        && host.is_live
+                        && host.successors.len() == R
+                        && between(contact.position(), self.id.position(), host.successors[0].position())
+                    => Some(Self {
+                    is_live: true,
                     successors: host.successors,
-                    predecessor: host.predecessor,
+                    predecessor: contact,
                     pending_request: None,
-                    next_request_id: self.next_request_id,
+                    ..*self
                 }),
-                None => None,
+                _ => None,
             }
         }
     }
@@ -219,11 +228,11 @@ impl HostState {
     ) -> Option<(Self, Option<Packet>)> {
         if self.is_live && dst == self.id
             && self.successors.len() > 0 && src == self.successors[0]
-            && succ_list.len() == K
+            && succ_list.len() == R
             && self.pending_request == Some((src, Message::StabilizeFromSuccessorReq { request_id }))
         {
             let next = Self {
-                successors: seq![src] + succ_list.take((K - 1) as int),
+                successors: seq![src] + succ_list.take((R - 1) as int),
                 pending_request: None,
                 ..*self
             };
@@ -268,11 +277,11 @@ impl HostState {
         request_id: nat,
         succ_list: Seq<HostID>,
     ) -> Option<(Self, Option<Packet>)> {
-        if self.is_live && dst == self.id && succ_list.len() == K
+        if self.is_live && dst == self.id && succ_list.len() == R
             && self.pending_request == Some((src, Message::StabilizeFromPredecessorReq { request_id }))
         {
             let next = Self {
-                successors: seq![src] + succ_list.take((K - 1) as int),
+                successors: seq![src] + succ_list.take((R - 1) as int),
                 pending_request: None,
                 ..*self
             };
@@ -334,18 +343,20 @@ impl HostState {
     }
 
     /// Checks whether an enabled action takes `prev` to `self` with these packets.
-    spec fn step(
+    /// Joins read the pre-state map, and failures check the map after updating this host.
+    pub(crate) closed spec fn step(
         &self,
         prev: &Self,
-        hosts: Map<HostID, HostState>,
+        hosts_before: Map<HostID, HostState>,
         received: Option<Packet>,
         sent: Option<Packet>,
     ) -> bool {
         match (received, sent) {
             (None, None) => {
-                prev.fail(hosts, *self) == Some(*self)
+                let hosts_after = hosts_before.insert(self.id, *self);
+                prev.fail(hosts_after, *self) == Some(*self)
                     || (exists |contact: HostID|
-                        #[trigger] prev.join(hosts, contact, self.id, self.is_live) == Some(*self))
+                        #[trigger] prev.join(hosts_before, contact) == Some(*self))
             },
             (None, Some(packet)) => {
                 prev.stabilize_from_successor_req() == Some((*self, Some(packet)))
@@ -384,5 +395,7 @@ impl HostState {
     }
 
 }
+
+type HostExecution = spec_fn(nat) -> HostState;
 
 }

@@ -6,18 +6,64 @@ verus! {
 proof fn host_step_preserves_request_sequence(
     prev: HostState,
     next: HostState,
-    hosts: Map<HostID, HostState>,
+    hosts_before: Map<HostID, HostState>,
     received: Option<Packet>,
     sent: Option<Packet>,
 )
-    requires next.step(&prev, hosts, received, sent),
+    requires next.step(&prev, hosts_before, received, sent),
     ensures next.id == prev.id, next.next_request_id >= prev.next_request_id,
 {
-    if received.is_none() && sent.is_none() && prev.fail(hosts, next) != Some(next) {
+    let hosts_after = hosts_before.insert(next.id, next);
+    if received.is_none() && sent.is_none() && prev.fail(hosts_after, next) != Some(next) {
         let contact = choose |contact: HostID|
-            prev.join(hosts, contact, next.id, next.is_live) == Some(next);
-        assert(prev.join(hosts, contact, next.id, next.is_live) == Some(next));
+            prev.join(hosts_before, contact) == Some(next);
+        assert(prev.join(hosts_before, contact) == Some(next));
     }
+}
+
+proof fn join_uses_live_pre_state_contact() {
+    let contact = HostID { id: 0x7fff_ffff_ffff_ffff };
+    let first = HostID { id: 2 };
+    let second = HostID { id: 5 };
+    let third = HostID { id: 8 };
+    let joining = HostState {
+        id: HostID { id: 0 },
+        is_live: false,
+        successors: Seq::empty(),
+        predecessor: third,
+        pending_request: None,
+        next_request_id: 4,
+    };
+    let contact_state = HostState {
+        id: contact,
+        is_live: true,
+        successors: seq![first, second, third],
+        next_request_id: 0,
+        ..joining
+    };
+    let hosts = Map::empty().insert(joining.id, joining).insert(contact, contact_state);
+    let joined = HostState {
+        is_live: true,
+        successors: contact_state.successors,
+        predecessor: contact,
+        ..joining
+    };
+
+    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+    assert(joining.join(hosts, contact) == Some(joined));
+    assert(joined.step(&joining, hosts, None, None));
+
+    let self_only = Map::empty().insert(joining.id, joining);
+    let empty_join = HostState { is_live: true, ..joining };
+    assert(!empty_join.step(&joining, self_only, None, None));
+
+    let dead_contact = HostState { is_live: false, ..contact_state };
+    assert(joining.join(hosts.insert(contact, dead_contact), contact).is_none());
+
+    let same_position = HostState { id: HostID { id: 0x8000_0000_0000_0002 }, ..joining };
+    let outside_interval = HostState { id: second, ..joining };
+    assert(same_position.join(hosts, contact).is_none());
+    assert(outside_interval.join(hosts, contact).is_none());
 }
 
 proof fn stabilize_from_successor_across_wraparound() {
