@@ -19,11 +19,11 @@ IronFleet starts with an abstract system specification, then defines a distribut
 
 | File | Current role |
 | --- | --- |
-| [`src/hosts.rs`](src/hosts.rs) | Relational host model with ring positions, successor lists, request sequencing, and a `Host::step` predicate over state and packets. |
+| [`src/hosts.rs`](src/hosts.rs) | Relational host model with ring positions, successor lists, request sequencing, and a `HostState::step` predicate over state and packets. |
 | [`src/system.rs`](src/system.rs) | Early system-specification sketch with a ghost history. |
 | [`src/lib.rs`](src/lib.rs) | Crate root that declares the host and system modules. |
 
-When changing host semantics, inspect the corresponding `Host::step` cases and proofs. Use the existing wraparound, rectify-dispatch, and request-sequence proofs as examples. Keep claims scoped to the model being verified. Eventual ring convergence requires a system-level model and progress assumptions.
+When changing host semantics, inspect the corresponding `HostState::step` cases and proofs. Use the existing wraparound, rectify-dispatch, and request-sequence proofs as examples. Keep claims scoped to the model being verified. Eventual ring convergence requires a system-level model and progress assumptions.
 
 ## Verus workflow
 

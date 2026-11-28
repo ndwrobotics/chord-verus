@@ -4,7 +4,7 @@ use crate::hosts::*;
 verus!{
 
 ghost struct SpecState<'a> {
-    history: Seq<&'a Host>
+    history: Seq<&'a HostState>
 }
 
 spec fn spec_init(s: SpecState) -> bool{
@@ -12,7 +12,7 @@ spec fn spec_init(s: SpecState) -> bool{
 }
 
 spec fn spec_next(s_old: SpecState, s_new: SpecState) -> bool{
-    exists |actor: Host| s_new.history == s_old.history.push(&actor)
+    exists |actor: HostState| s_new.history == s_old.history.push(&actor)
 }
 
 }

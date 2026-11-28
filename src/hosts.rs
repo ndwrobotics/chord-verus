@@ -1,5 +1,8 @@
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+mod proofs;
+
 verus! {
 
 
@@ -80,7 +83,7 @@ pub struct Packet {
 }
 
 
-pub struct Host {
+pub struct HostState {
     id: HostID,
     is_live: bool,
     successors: Seq<HostID>,
@@ -91,14 +94,14 @@ pub struct Host {
     next_request_id: nat,
 }
 
-impl Host {
+impl HostState {
 
     /// Compares the full host state, including the order of successors.
     pub open spec fn eq(&self, other: &Self) -> bool {
         *self == *other
     }
 
-    spec fn valid_successors(&self, hosts: Map<HostID, Host>) -> bool {
+    spec fn valid_successors(&self, hosts: Map<HostID, HostState>) -> bool {
         self.successors.len() == K
             && self.successors.no_duplicates()
             && exists |id: HostID| {
@@ -124,7 +127,7 @@ impl Host {
 
     spec fn join(
         &self,
-        hosts: Map<HostID, Host>,
+        hosts: Map<HostID, HostState>,
         contact: HostID,
         id: HostID,
         is_live: bool,
@@ -149,7 +152,7 @@ impl Host {
 
     spec fn fail(
         &self,
-        hosts: Map<HostID, Host>,
+        hosts: Map<HostID, HostState>,
         prev: Self
     ) -> Option<Self> {
         let next = Self {
@@ -334,7 +337,7 @@ impl Host {
     spec fn step(
         &self,
         prev: &Self,
-        hosts: Map<HostID, Host>,
+        hosts: Map<HostID, HostState>,
         received: Option<Packet>,
         sent: Option<Packet>,
     ) -> bool {
@@ -380,148 +383,6 @@ impl Host {
         }
     }
 
-}
-
-proof fn host_step_preserves_request_sequence(
-    prev: Host,
-    next: Host,
-    hosts: Map<HostID, Host>,
-    received: Option<Packet>,
-    sent: Option<Packet>,
-)
-    requires next.step(&prev, hosts, received, sent),
-    ensures next.id == prev.id, next.next_request_id >= prev.next_request_id,
-{
-    if received.is_none() && sent.is_none() && prev.fail(hosts, next) != Some(next) {
-        let contact = choose |contact: HostID|
-            prev.join(hosts, contact, next.id, next.is_live) == Some(next);
-        assert(prev.join(hosts, contact, next.id, next.is_live) == Some(next));
-    }
-}
-
-proof fn stabilize_from_successor_across_wraparound() {
-    let first = HostID { id: 2 };
-    let candidate = HostID { id: 0 };
-    let second = HostID { id: 5 };
-    let third = HostID { id: 8 };
-    let last = HostID { id: 11 };
-    let host = Host {
-        id: HostID { id: 0x7fff_ffff_ffff_ffff },
-        is_live: true,
-        successors: seq![first, third, last],
-        predecessor: last,
-        pending_request: None,
-        next_request_id: 0,
-    };
-    let successor = Host {
-        id: first,
-        is_live: true,
-        successors: seq![second, third, last],
-        predecessor: candidate,
-        pending_request: None,
-        next_request_id: 0,
-    };
-
-    let (waiting, sent) = host.stabilize_from_successor_req().unwrap();
-    let request = sent.unwrap();
-    let reply = successor.stabilize_from_successor_response(request.src, request.dst, 0).unwrap();
-    assert(waiting.step(&host, Map::empty(), None, Some(request)));
-    assert(successor.step(&successor, Map::empty(), Some(request), Some(reply)));
-    let (next, sent) = waiting.stabilize_from_successor_update(
-        reply.src, reply.dst, 0, successor.successors, successor.predecessor,
-    ).unwrap();
-
-    assert(next.successors =~= seq![first, second, third]);
-    assert(next.predecessor == host.predecessor);
-    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
-    assert(sent == Some(Packet {
-        src: host.id,
-        dst: candidate,
-        msg: Message::StabilizeFromPredecessorReq { request_id: 1 },
-    }));
-    assert(next.step(&waiting, Map::empty(), Some(reply), sent));
-    assert(next.pending_request == Some((candidate, sent.unwrap().msg)));
-
-    let closer = Host { id: candidate, successors: seq![first, second, third], ..successor };
-    let follow_up = sent.unwrap();
-    let reply = closer.stabilize_from_predecessor_response(
-        follow_up.src, follow_up.dst, 1,
-    ).unwrap();
-    assert(closer.step(&closer, Map::empty(), Some(follow_up), Some(reply)));
-    let (stabilized, notification) = next.stabilize_from_predecessor_update(
-        reply.src, reply.dst, 1, closer.successors,
-    ).unwrap();
-    assert(stabilized.successors =~= seq![candidate, first, second]);
-    assert(stabilized.pending_request.is_none());
-    let trigger = Packet { src: host.id, dst: candidate, msg: Message::RectifyTrigger };
-    assert(notification == Some(trigger));
-    assert(stabilized.step(&next, Map::empty(), Some(reply), Some(trigger)));
-
-    let successor = Host { predecessor: host.id, ..successor };
-    let reply = successor.stabilize_from_successor_response(request.src, request.dst, 0).unwrap();
-    let trigger = Packet { src: host.id, dst: successor.id, msg: Message::RectifyTrigger };
-    let idle = Host { successors: next.successors, pending_request: None, ..waiting };
-    assert(idle.step(&waiting, Map::empty(), Some(reply), Some(trigger)));
-
-    let (waiting_again, sent_again) = idle.stabilize_from_successor_req().unwrap();
-    let request_again = sent_again.unwrap();
-    assert(waiting_again.step(&idle, Map::empty(), None, Some(request_again)));
-    assert(request_again.msg == (Message::StabilizeFromSuccessorReq { request_id: 1 }));
-    assert forall |following: Host, outgoing: Option<Packet>|
-        !following.step(&waiting_again, Map::empty(), Some(reply), outgoing) by {};
-    let reply_again = successor.stabilize_from_successor_response(
-        request_again.src, request_again.dst, 1,
-    ).unwrap();
-    let idle_again = Host { pending_request: None, ..waiting_again };
-    assert(idle_again.step(&waiting_again, Map::empty(), Some(reply_again), Some(trigger)));
-}
-
-proof fn rectify_dispatch(host: Host, predecessor: Host, candidate: HostID)
-    requires
-        host.is_live,
-        predecessor.is_live,
-        host.pending_request.is_none(),
-        host.predecessor == predecessor.id,
-{
-    let trigger = Packet { src: candidate, dst: host.id, msg: Message::RectifyTrigger };
-    let request = Packet {
-        src: host.id,
-        dst: predecessor.id,
-        msg: Message::RectifyRequest { request_id: host.next_request_id, candidate },
-    };
-    let waiting = Host {
-        pending_request: Some((request.dst, request.msg)),
-        next_request_id: host.next_request_id + 1,
-        ..host
-    };
-    let response = Packet {
-        src: predecessor.id,
-        dst: host.id,
-        msg: Message::RectifyResponse { request_id: host.next_request_id, candidate },
-    };
-    let predecessor_id = if between(predecessor.id.position(), candidate.position(), host.id.position()) {
-        candidate
-    } else {
-        host.predecessor
-    };
-    let next = Host { predecessor: predecessor_id, pending_request: None, ..waiting };
-    assert(waiting.step(&host, Map::empty(), Some(trigger), Some(request)));
-    assert(predecessor.step(&predecessor, Map::empty(), Some(request), Some(response)));
-    assert(next.step(&waiting, Map::empty(), Some(response), None));
-    let old_position = predecessor.id.position().value;
-    let candidate_position = candidate.position().value;
-    let host_position = host.id.position().value;
-    if old_position > host_position
-        && (candidate_position > old_position || candidate_position < host_position)
-    {
-        assert(next.predecessor == candidate);
-    }
-    if candidate_position == old_position || candidate_position == host_position {
-        assert(next.predecessor == host.predecessor);
-    }
-    assert(!next.step(&next, Map::empty(), Some(response), None));
-    assert(!host.step(&host, Map::empty(), Some(trigger), None));
-    assert(!predecessor.step(&predecessor, Map::empty(), Some(request), None));
 }
 
 }
