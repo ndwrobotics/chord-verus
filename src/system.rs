@@ -78,23 +78,29 @@ impl SpecState {
         }
     }
 
+    /// OrderedRing (Zave, Section VI-C). A ring edge skips no other ring member.
     pub(crate) closed spec fn ordered_ring(self) -> bool {
-        forall |h : HostID| {
-            self.is_member(h) ==> {
-                match self.best_succ(h) {
-                    None => false,
-                    Some(succ) => forall |g: HostID| {
-                        self.is_member(g) ==> ! #[trigger] between(h.position(), g.position(), succ.position())
-                    }
+        forall |h: HostID| #[trigger] self.is_ring_member(h) ==> {
+            match self.best_succ(h) {
+                None => false,
+                Some(succ) => forall |g: HostID| {
+                    self.is_ring_member(g)
+                        ==> !(#[trigger] between(h.position(), g.position(), succ.position()))
                 }
-
             }
         }
     }
 
     spec fn init(self) -> bool {
-        self.host_states.len() == R + 1 // TODO validate host states and check that all hosts are principals
-        && self.network.is_empty()
+        self.host_states.len() == R + 1
+            && self.network.is_empty()
+            && self.invariant()
+            && (forall |id: HostID| #[trigger] self.host_states.contains_key(id) ==> {
+                let host = self.host_states.index(id);
+                host.id() == id
+                    && host.successors().len() == R
+                    && host.has_initial_request_state()
+            })
     }
 
     spec fn next(self, prev: SpecState) -> bool {
@@ -117,6 +123,9 @@ impl SpecState {
                         &prev.host_states.index(id), prev.host_states, received_packet, sent_packet,
                     )
                     && self.host_states == prev.host_states.insert(id, new_host)
+                    // A failure must preserve live successors for survivors and the principal threshold.
+                    && ((prev.is_member(id) && !self.is_member(id))
+                        ==> (self.one_live_successor() && self.sufficient_principals()))
                     // Add sent packets to the network and receive only packets already present.
                     && self.network == match sent_packet {
                         Some(packet) => prev.network.insert(packet),

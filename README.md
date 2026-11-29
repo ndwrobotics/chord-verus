@@ -28,6 +28,8 @@ A Verus model of Chord ring maintenance, written in Rust.
 - [`src/implementation/`](src/implementation/) is a scaffold for the executable
   protocol and its refinement proofs.
 
+See [TODO.md](TODO.md) for tracked model gaps.
+
 ## Prerequisites
 
 Install Rust through rustup and put `verus` and `cargo-verus` on your PATH.

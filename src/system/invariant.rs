@@ -1,17 +1,8 @@
 use super::SpecState;
-use crate::{
-    hosts::{HostID, R},
-    ring::{between, RingPosition},
-};
+use crate::{hosts::{HostID, R}, ring::between};
 use vstd::prelude::*;
 
 verus! {
-
-/// Tests whether the clockwise arc skips a position. In Zave's ordering,
-/// equal endpoints make a full turn that skips every other position.
-spec fn skips(start: RingPosition, candidate: RingPosition, end: RingPosition) -> bool {
-    between(start, candidate, end) || (start == end && candidate != start)
-}
 
 impl SpecState {
     spec fn extended_successor_list(self, member: HostID) -> Seq<HostID> {
@@ -20,7 +11,7 @@ impl SpecState {
 
     ///
     /// Every member has a live entry in its successor list.
-    spec fn one_live_successor(self) -> bool {
+    pub(super) closed spec fn one_live_successor(self) -> bool {
         forall |member: HostID| #[trigger] self.is_member(member) ==> {
             let successors = self.host_states.index(member).successors();
             exists |successor: HostID| #[trigger] successors.contains(successor)
@@ -34,7 +25,7 @@ impl SpecState {
         self.is_member(candidate)
             && forall |member: HostID| #[trigger] self.is_member(member) ==> {
                 let extended = self.extended_successor_list(member);
-                forall |i: int| 0 <= i && i + 1 < extended.len() ==> !(#[trigger] skips(
+                forall |i: int| 0 <= i && i + 1 < extended.len() ==> !(#[trigger] between(
                     extended[i].position(),
                     candidate.position(),
                     extended[i + 1].position(),
@@ -43,7 +34,7 @@ impl SpecState {
     }
 
     /// At least R + 1 principal positions exist. Each position counts once.
-    spec fn sufficient_principals(self) -> bool {
+    pub(super) closed spec fn sufficient_principals(self) -> bool {
         let principals = self.host_states.dom().filter(|id: HostID| self.is_principal(id));
         principals.map(|id: HostID| id.position()).len() >= R + 1
     }
@@ -69,7 +60,7 @@ impl SpecState {
         forall |member: HostID| #[trigger] self.is_member(member) ==> {
             let extended = self.extended_successor_list(member);
             forall |i: int, j: int, k: int| 0 <= i < j < k < extended.len()
-                ==> #[trigger] skips(
+                ==> #[trigger] between(
                     extended[i].position(),
                     extended[j].position(),
                     extended[k].position(),

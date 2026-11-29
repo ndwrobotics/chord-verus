@@ -4,6 +4,15 @@ use vstd::prelude::*;
 
 verus! {
 
+proof fn bootstrap_initializes_request_state(state: SpecState, id: HostID)
+    requires
+        state.init(),
+        state.host_states.contains_key(id),
+    ensures
+        state.host_states.index(id).has_initial_request_state(),
+{
+}
+
 proof fn changed_existing_host_takes_step(prev: SpecState, next: SpecState, id: HostID)
     requires
         next.next(prev),

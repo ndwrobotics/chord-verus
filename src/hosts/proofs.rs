@@ -178,7 +178,7 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
     let old_position = predecessor.id.position().value;
     let candidate_position = candidate.position().value;
     let host_position = host.id.position().value;
-    if old_position > host_position
+    if old_position >= host_position
         && (candidate_position > old_position || candidate_position < host_position)
     {
         assert(next.predecessor == candidate);

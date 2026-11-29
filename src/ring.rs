@@ -23,12 +23,19 @@ impl RingPosition {
     }
 }
 
-/// Tests whether three distinct positions occur in the given clockwise order.
-pub open(crate) spec fn between(p1: RingPosition, p2: RingPosition, p3: RingPosition) -> (out: bool)
+/// Tests whether `candidate` is strictly inside the clockwise arc from `start` to `end`.
+/// Equal endpoints make a full turn containing every other position.
+pub open(crate) spec fn between(
+    start: RingPosition,
+    candidate: RingPosition,
+    end: RingPosition,
+) -> bool
 {
-    p1.value < p2.value < p3.value
-        || p2.value < p3.value < p1.value
-        || p3.value < p1.value < p2.value
+    if start.value < end.value {
+        start.value < candidate.value < end.value
+    } else {
+        start.value < candidate.value || candidate.value < end.value
+    }
 }
 
 }

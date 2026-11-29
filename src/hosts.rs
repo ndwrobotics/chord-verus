@@ -91,6 +91,7 @@ impl HostState {
     }
 
     spec fn valid_successors(&self, hosts: Map<HostID, HostState>) -> bool {
+        let owner = self.id.position();
         self.successors.len() == R
             && self.successors.no_duplicates()
             && exists |id: HostID| {
@@ -101,17 +102,24 @@ impl HostState {
             }
             && forall|i: int, j: int|
                 0 <= i && j == i + 1 && j < self.successors.len()
-                ==> between(
-                    self.id.position(),
-                    self.successors[i].position(),
-                    self.successors[j].position(),
-                )
+                ==> {
+                    // The owner's position occurs only at the start of the extended list.
+                    owner != self.successors[j].position()
+                        && #[trigger] between(
+                            owner,
+                            self.successors[i].position(),
+                            self.successors[j].position(),
+                        )
+                }
             // TODO existence of a live host can probably be proven elsewhere as a lemma
     }
 
+    pub(crate) closed spec fn has_initial_request_state(&self) -> bool {
+        self.pending_request.is_none() && self.next_request_id == 0
+    }
+
     pub(crate) closed spec fn init(&self) -> bool {
-        //TODO
-        !self.is_live && self.pending_request.is_none() && self.next_request_id == 0
+        !self.is_live && self.has_initial_request_state()
     }
 
     spec fn join(&self, hosts_before: Map<HostID, HostState>, contact: HostID) -> Option<Self> {
