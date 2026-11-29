@@ -34,3 +34,9 @@ cargo verus verify   # Check the proofs.
 cargo build          # Compile the Rust library.
 cargo verus build    # Check the proofs and compile the library.
 ```
+
+# Miscellaneous
+
+When retrieving an item from a spec or ghost map, use the syntax `map.index(key)` instead of `map[key]`.
+
+Put parentheses around implies ... by blocks, e.g. `(implies { ... } by { ... })`
