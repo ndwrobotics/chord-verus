@@ -1,6 +1,10 @@
-use crate::hosts::*;
+#[cfg(verus_keep_ghost)]
+use crate::{hosts::R, ring::between};
+use crate::hosts::{HostID, HostState, Packet};
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+mod convergence;
 #[cfg(verus_keep_ghost)]
 mod invariant;
 #[cfg(verus_keep_ghost)]
@@ -15,6 +19,78 @@ ghost struct SpecState {
 }
 
 impl SpecState {
+
+    spec fn is_member(self, id: HostID) -> bool {
+        self.host_states.contains_key(id) && self.host_states.index(id).is_live()
+    }
+
+    spec fn is_best_succ(self, host: HostID, i: int) -> bool {
+        let succs: Seq<HostID> = self.host_states.index(host).successors();
+        0 <= i < succs.len() && self.is_member(succs[i]) && forall |j: nat| {0 <= j < i ==> !self.is_member(succs[j as int])}
+    }
+
+    pub(crate) closed spec fn best_succ(self, host: HostID) -> Option<HostID> {
+        let i = choose |i: int| self.is_best_succ(host, i);
+        if self.is_best_succ(host, i){
+            Some(self.host_states.index(host).successors()[i])
+        } else {
+            None
+        }
+    }
+
+    pub(crate) closed spec fn best_descendant(self, host: HostID, k: nat) -> Option<HostID>
+    decreases k {
+        if k == 0 {
+            Some(host)
+        } else {
+            match self.best_succ(host) {
+                Some(succ) => self.best_descendant(succ, (k - 1) as nat),
+                None => None,
+            }
+        }
+    }
+
+    pub(crate) closed spec fn is_ring_member(self, host: HostID) -> bool {
+        self.is_member(host) && exists |k: nat| k > 0 && self.best_descendant(host, k) == Some(host)
+    }
+
+    pub(crate) closed spec fn is_appendage_member(self, host: HostID) -> bool {
+        self.is_member(host) && !self.is_ring_member(host)
+    }
+
+    /// ConnectedAppendages (Zave, Section VI-C). Every appendage member
+    /// reaches a ring member in finitely many best-successor steps.
+    pub(crate) closed spec fn connected_appendages(self) -> bool {
+        forall |appendage: HostID| #[trigger] self.is_appendage_member(appendage) ==> {
+            exists |steps: nat, ring_member: HostID|
+                #[trigger] self.best_descendant(appendage, steps) == Some(ring_member)
+                    && #[trigger] self.is_ring_member(ring_member)
+        }
+    }
+
+    pub(crate) closed spec fn at_least_one_ring(self) -> bool {
+        exists |h: HostID| self.is_ring_member(h)
+    }
+
+    pub(crate) closed spec fn at_most_one_ring(self) -> bool {
+        forall |h: HostID, g: HostID| {
+            self.is_ring_member(h) && self.is_ring_member(g) ==> exists |k: nat| self.best_descendant(g, k) == Some(h)
+        }
+    }
+
+    pub(crate) closed spec fn ordered_ring(self) -> bool {
+        forall |h : HostID| {
+            self.is_member(h) ==> {
+                match self.best_succ(h) {
+                    None => false,
+                    Some(succ) => forall |g: HostID| {
+                        self.is_member(g) ==> ! #[trigger] between(h.position(), g.position(), succ.position())
+                    }
+                }
+
+            }
+        }
+    }
 
     spec fn init(self) -> bool {
         self.host_states.len() == R + 1 // TODO validate host states and check that all hosts are principals

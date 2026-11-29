@@ -1,7 +1,32 @@
 # Verified Chord
 
-A Rust library with Verus verification enabled. The initial `max_id` function
-in `src/lib.rs` demonstrates executable code with a verified postcondition.
+A Verus model of Chord ring maintenance, written in Rust.
+
+## Repository guide
+
+1. Start with [`HostState::step`](src/hosts.rs) for the local transitions and
+   packet dispatch. [`ring.rs`](src/ring.rs) defines the shared identifier space
+   and clockwise ordering.
+2. Read the [system model](src/system.rs) for how host steps compose with the
+   network, what makes a trace valid, and how appendages reach the ring through
+   best successors.
+3. See the [system invariant](src/system/invariant.rs) for live successors,
+   principal members, and the extended successor-list properties. The
+   [convergence specification](src/system/convergence.rs) defines ideal ring
+   states and the goal after membership stabilizes.
+
+## Verification status
+
+- Verus checks the [host proofs](src/hosts/proofs.rs), including request-ID
+  monotonicity and transition scenarios for join, stabilize, and rectify. A
+  [system lemma](src/system/proofs.rs) connects changes to registered hosts to
+  valid host steps.
+- Open proof obligations include establishing and preserving the system invariant,
+  deriving `NoDuplicates`, `OrderedSuccessorLists`, and `ConnectedAppendages`
+  from it, and proving convergence. See the [project assumptions](ASSUMPTIONS.md)
+  for the state representation conditions and the convergence progress premise.
+- [`src/implementation/`](src/implementation/) is a scaffold for the executable
+  protocol and its refinement proofs.
 
 ## Prerequisites
 
@@ -23,10 +48,9 @@ cargo build
 cargo verus build
 ```
 
-Add implementation and proof modules under `src/` and declare them in
-`src/lib.rs`. Import `vstd::prelude::*` and use `verus! { ... }` for verified
-code. Open this folder in VS Code with the Verus Analyzer extension for IDE
-support.
+For VS Code support, open this folder with the Verus Analyzer extension. If the
+extension needs an explicit path to your Verus binary, set
+`verus-analyzer.verus.binary` in your VS Code user settings.
 
 See the [Verus Cargo guide](https://verus-lang.github.io/verus/guide/cargo_verus.html)
 and [Verus tutorial](https://verus-lang.github.io/verus/guide/).

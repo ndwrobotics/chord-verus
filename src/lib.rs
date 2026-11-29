@@ -1,10 +1,5 @@
-//! Building blocks for verified Chord.
+//! A Verus model of Chord ring maintenance.
 
-use vstd::prelude::*;
 mod hosts;
+mod ring;
 mod system;
-
-verus! {
-
-
-}

@@ -1,3 +1,5 @@
+#[cfg(verus_keep_ghost)]
+use crate::ring::{between, RingPosition, M};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -6,27 +8,7 @@ mod proofs;
 verus! {
 
 
-// TODO move params
 pub const R: usize = 3; // Successor list length
-pub const M: u64 = 63; // Bit length of ring positions
-
-
-pub struct RingPosition {
-    pub(crate) value: u64
-}
-
-impl RingPosition {
-    #[verifier::type_invariant]
-    pub(crate) closed spec fn well_formed(self) -> bool {
-        self.value < (1u64 << M)
-    }
-
-    pub fn new(value: u64) -> (out: Self)
-    {
-        assert((1u64 << M) > 0) by (bit_vector);
-        Self { value: value % (1u64 << M) }
-    }
-}
 
 pub struct HostID {
     id: u64
@@ -41,15 +23,6 @@ impl HostID {
 pub closed spec fn hash(value: &HostID) -> RingPosition {
     // Use the low M bits as the host's identifier on the ring.
     RingPosition { value: (value.id % (1u64 << M)) as u64 }
-}
-
-/// Returns true if p1 < p2 < p3 when interpreted as ring positions
-/// (i.e. integers mod 1 << M)
-pub open(crate) spec fn between(p1: RingPosition, p2: RingPosition, p3: RingPosition) -> (out: bool)
-{
-    p1.value < p2.value < p3.value
-        || p2.value < p3.value < p1.value
-        || p3.value < p1.value < p2.value
 }
 
 pub enum Message {

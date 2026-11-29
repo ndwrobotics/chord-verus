@@ -1,7 +1,7 @@
 use super::SpecState;
 use crate::{
-    hosts::{between, HostID, HostState, RingPosition, R},
-    system::SpecExecution,
+    hosts::{HostID, R},
+    ring::{between, RingPosition},
 };
 use vstd::prelude::*;
 
@@ -14,10 +14,11 @@ spec fn skips(start: RingPosition, candidate: RingPosition, end: RingPosition) -
 }
 
 impl SpecState {
-    spec fn is_member(self, id: HostID) -> bool {
-        self.host_states.contains_key(id) && self.host_states.index(id).is_live()
+    spec fn extended_successor_list(self, member: HostID) -> Seq<HostID> {
+        seq![member] + self.host_states.index(member).successors()
     }
 
+    ///
     /// Every member has a live entry in its successor list.
     spec fn one_live_successor(self) -> bool {
         forall |member: HostID| #[trigger] self.is_member(member) ==> {
@@ -32,7 +33,7 @@ impl SpecState {
     spec fn is_principal(self, candidate: HostID) -> bool {
         self.is_member(candidate)
             && forall |member: HostID| #[trigger] self.is_member(member) ==> {
-                let extended = seq![member] + self.host_states.index(member).successors();
+                let extended = self.extended_successor_list(member);
                 forall |i: int| 0 <= i && i + 1 < extended.len() ==> !(#[trigger] skips(
                     extended[i].position(),
                     candidate.position(),
@@ -52,54 +53,28 @@ impl SpecState {
         self.one_live_successor() && self.sufficient_principals()
     }
 
-    pub closed spec fn is_ideal(self) -> bool {
-        forall |member: HostID| self.is_member(member) ==> {
-            let host: HostState = self.host_states.index(member);
-            let first_successor_id: HostID = host.successors()[0];
-            let predecessor_id: HostID = host.predecessor();
-            // All pointers point to live nodes
-            forall |s: HostID| #[trigger] host.successors().contains(s) ==> self.is_member(s)
-            && self.is_member(predecessor_id)
-            // and every first successor is correct
-            && forall |p: HostID|
-                !(self.is_member(p)
-                && #[trigger] between(member.position(), p.position(), first_successor_id.position()))
-            // and every predecessor is correct
-            && forall |p : HostID|
-                !(self.is_member(p)
-                && #[trigger] between(predecessor_id.position(), p.position(), member.position()))
-            // successor lists overlap correctly
-            && host.successors()[1..] == self.host_states.index(first_successor_id).successors()[..R]
+    /// NoDuplicates (Zave, Section VI-B). Every live member's extended
+    /// successor list has R + 1 distinct ring positions.
+    pub(crate) closed spec fn no_duplicates(self) -> bool {
+        forall |member: HostID| #[trigger] self.is_member(member) ==> {
+            let extended = self.extended_successor_list(member);
+            extended.len() == R + 1
+                && extended.map_values(|id: HostID| id.position()).no_duplicates()
         }
     }
-}
 
-impl SpecExecution {
-    spec fn is_join(self, t: nat) -> bool {
-        let before = (self.trace)(t);
-        let after = (self.trace)(t + 1);
-        exists |id: HostID| !before.is_member(id) && #[trigger] after.is_member(id)
-    }
-
-    spec fn is_fail(self, t: nat) -> bool {
-        let before = (self.trace)(t);
-        let after = (self.trace)(t + 1);
-        exists |id: HostID| #[trigger] before.is_member(id) && !after.is_member(id)
-    }
-
-    spec fn membership_stable_from(self, start: nat) -> bool {
-        forall |t: nat| start <= t ==> !#[trigger] self.is_join(t) && !self.is_fail(t)
-    }
-
-    spec fn ideal_from(self, start: nat) -> bool {
-        forall |t: nat| start <= t ==> #[trigger] (self.trace)(t).is_ideal()
-    }
-}
-
-pub closed spec fn eventually_ideal() -> bool {
-    forall |spec_execution: SpecExecution, k: nat| {
-        spec_execution.is_valid() && #[trigger] spec_execution.membership_stable_from(k)
-            ==> exists |t: nat| #[trigger] spec_execution.ideal_from(t)
+    /// OrderedSuccessorLists (Zave, Section VI-B). Every triple of entries
+    /// taken in list order satisfies Zave's between relation.
+    pub(crate) closed spec fn ordered_successor_lists(self) -> bool {
+        forall |member: HostID| #[trigger] self.is_member(member) ==> {
+            let extended = self.extended_successor_list(member);
+            forall |i: int, j: int, k: int| 0 <= i < j < k < extended.len()
+                ==> #[trigger] skips(
+                    extended[i].position(),
+                    extended[j].position(),
+                    extended[k].position(),
+                )
+        }
     }
 }
 
