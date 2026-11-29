@@ -2,8 +2,8 @@
 
 use super::{SpecExecution, SpecState};
 use crate::{
-    hosts::{HostID, HostState, R},
-    ring::between,
+    hosts::{HostState, R},
+    ring::{between, HostID},
 };
 use vstd::prelude::*;
 
@@ -21,10 +21,10 @@ impl SpecState {
                 && self.is_member(predecessor_id)
                 && (forall |s: HostID| #[trigger] successors.contains(s) ==> self.is_member(s))
                 && (forall |p: HostID| self.is_member(p) ==> {
-                    !(#[trigger] between(member.position(), p.position(), first_successor_id.position()))
+                    !(#[trigger] between(member, p, first_successor_id))
                 })
                 && (forall |p: HostID| self.is_member(p) ==> {
-                    !(#[trigger] between(predecessor_id.position(), p.position(), member.position()))
+                    !(#[trigger] between(predecessor_id, p, member))
                 })
                 && successors[1..] == self.host_states.index(first_successor_id).successors()[..R - 1]
         }

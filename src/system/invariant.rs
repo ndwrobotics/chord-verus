@@ -1,5 +1,8 @@
 use super::SpecState;
-use crate::{hosts::{HostID, R}, ring::between};
+use crate::{
+    hosts::R,
+    ring::{between, HostID},
+};
 use vstd::prelude::*;
 
 verus! {
@@ -26,9 +29,9 @@ impl SpecState {
             && forall |member: HostID| #[trigger] self.is_member(member) ==> {
                 let extended = self.extended_successor_list(member);
                 forall |i: int| 0 <= i && i + 1 < extended.len() ==> !(#[trigger] between(
-                    extended[i].position(),
-                    candidate.position(),
-                    extended[i + 1].position(),
+                    extended[i],
+                    candidate,
+                    extended[i + 1],
                 ))
             }
     }
@@ -36,7 +39,7 @@ impl SpecState {
     /// At least R + 1 principal positions exist. Each position counts once.
     pub(super) closed spec fn sufficient_principals(self) -> bool {
         let principals = self.host_states.dom().filter(|id: HostID| self.is_principal(id));
-        principals.map(|id: HostID| id.position()).len() >= R + 1
+        principals.len() >= R + 1
     }
 
     /// Zave's Chord invariant (Sections IV and VI-B).
@@ -50,7 +53,7 @@ impl SpecState {
         forall |member: HostID| #[trigger] self.is_member(member) ==> {
             let extended = self.extended_successor_list(member);
             extended.len() == R + 1
-                && extended.map_values(|id: HostID| id.position()).no_duplicates()
+                && extended.no_duplicates()
         }
     }
 
@@ -61,9 +64,9 @@ impl SpecState {
             let extended = self.extended_successor_list(member);
             forall |i: int, j: int, k: int| 0 <= i < j < k < extended.len()
                 ==> #[trigger] between(
-                    extended[i].position(),
-                    extended[j].position(),
-                    extended[k].position(),
+                    extended[i],
+                    extended[j],
+                    extended[k],
                 )
         }
     }

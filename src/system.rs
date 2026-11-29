@@ -1,6 +1,9 @@
 #[cfg(verus_keep_ghost)]
 use crate::{hosts::R, ring::between};
-use crate::hosts::{HostID, HostState, Packet};
+use crate::{
+    hosts::{HostState, Packet},
+    ring::HostID,
+};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -85,7 +88,7 @@ impl SpecState {
                 None => false,
                 Some(succ) => forall |g: HostID| {
                     self.is_ring_member(g)
-                        ==> !(#[trigger] between(h.position(), g.position(), succ.position()))
+                        ==> !(#[trigger] between(h, g, succ))
                 }
             }
         }
@@ -99,6 +102,7 @@ impl SpecState {
                 let host = self.host_states.index(id);
                 host.id() == id
                     && host.successors().len() == R
+                    && host.has_valid_positions()
                     && host.has_initial_request_state()
             })
     }

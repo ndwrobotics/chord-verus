@@ -1,4 +1,5 @@
 use super::*;
+use crate::ring::M;
 use vstd::prelude::*;
 
 verus! {
@@ -22,12 +23,13 @@ proof fn host_step_preserves_request_sequence(
 }
 
 proof fn join_uses_live_pre_state_contact() {
-    let contact = HostID { id: 0x7fff_ffff_ffff_ffff };
-    let first = HostID { id: 2 };
-    let second = HostID { id: 5 };
-    let third = HostID { id: 8 };
+    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+    let contact = HostID { value: 0x7fff_ffff_ffff_ffff };
+    let first = HostID { value: 2 };
+    let second = HostID { value: 5 };
+    let third = HostID { value: 8 };
     let joining = HostState {
-        id: HostID { id: 0 },
+        id: HostID { value: 0 },
         is_live: false,
         successors: Seq::empty(),
         predecessor: third,
@@ -49,7 +51,6 @@ proof fn join_uses_live_pre_state_contact() {
         ..joining
     };
 
-    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
     assert(joining.join(hosts, contact) == Some(joined));
     assert(joined.step(&joining, hosts, None, None));
 
@@ -60,20 +61,21 @@ proof fn join_uses_live_pre_state_contact() {
     let dead_contact = HostState { is_live: false, ..contact_state };
     assert(joining.join(hosts.insert(contact, dead_contact), contact).is_none());
 
-    let same_position = HostState { id: HostID { id: 0x8000_0000_0000_0002 }, ..joining };
+    let at_first_successor = HostState { id: first, ..joining };
     let outside_interval = HostState { id: second, ..joining };
-    assert(same_position.join(hosts, contact).is_none());
+    assert(at_first_successor.join(hosts, contact).is_none());
     assert(outside_interval.join(hosts, contact).is_none());
 }
 
 proof fn stabilize_from_successor_across_wraparound() {
-    let first = HostID { id: 2 };
-    let candidate = HostID { id: 0 };
-    let second = HostID { id: 5 };
-    let third = HostID { id: 8 };
-    let last = HostID { id: 11 };
+    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+    let first = HostID { value: 2 };
+    let candidate = HostID { value: 0 };
+    let second = HostID { value: 5 };
+    let third = HostID { value: 8 };
+    let last = HostID { value: 11 };
     let host = HostState {
-        id: HostID { id: 0x7fff_ffff_ffff_ffff },
+        id: HostID { value: 0x7fff_ffff_ffff_ffff },
         is_live: true,
         successors: seq![first, third, last],
         predecessor: last,
@@ -100,7 +102,6 @@ proof fn stabilize_from_successor_across_wraparound() {
 
     assert(next.successors =~= seq![first, second, third]);
     assert(next.predecessor == host.predecessor);
-    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
     assert(sent == Some(Packet {
         src: host.id,
         dst: candidate,
@@ -166,7 +167,7 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
         dst: host.id,
         msg: Message::RectifyResponse { request_id: host.next_request_id, candidate },
     };
-    let predecessor_id = if between(predecessor.id.position(), candidate.position(), host.id.position()) {
+    let predecessor_id = if between(predecessor.id, candidate, host.id) {
         candidate
     } else {
         host.predecessor
@@ -175,9 +176,9 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
     assert(waiting.step(&host, Map::empty(), Some(trigger), Some(request)));
     assert(predecessor.step(&predecessor, Map::empty(), Some(request), Some(response)));
     assert(next.step(&waiting, Map::empty(), Some(response), None));
-    let old_position = predecessor.id.position().value;
-    let candidate_position = candidate.position().value;
-    let host_position = host.id.position().value;
+    let old_position = predecessor.id.value;
+    let candidate_position = candidate.value;
+    let host_position = host.id.value;
     if old_position >= host_position
         && (candidate_position > old_position || candidate_position < host_position)
     {

@@ -1,5 +1,5 @@
 use super::SpecState;
-use crate::hosts::{HostID, Packet};
+use crate::{hosts::Packet, ring::HostID};
 use vstd::prelude::*;
 
 verus! {

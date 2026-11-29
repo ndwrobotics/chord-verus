@@ -1,5 +1,6 @@
 #[cfg(verus_keep_ghost)]
-use crate::ring::{between, RingPosition, M};
+use crate::ring::between;
+use crate::ring::HostID;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -9,21 +10,6 @@ verus! {
 
 
 pub const R: usize = 3; // Successor list length
-
-pub struct HostID {
-    id: u64
-}
-
-impl HostID {
-    pub open spec fn position(&self) -> RingPosition{
-        hash(&self)
-    }
-}
-
-pub closed spec fn hash(value: &HostID) -> RingPosition {
-    // Use the low M bits as the host's identifier on the ring.
-    RingPosition { value: (value.id % (1u64 << M)) as u64 }
-}
 
 pub enum Message {
     Empty,
@@ -91,7 +77,7 @@ impl HostState {
     }
 
     spec fn valid_successors(&self, hosts: Map<HostID, HostState>) -> bool {
-        let owner = self.id.position();
+        let owner = self.id;
         self.successors.len() == R
             && self.successors.no_duplicates()
             && exists |id: HostID| {
@@ -104,11 +90,11 @@ impl HostState {
                 0 <= i && j == i + 1 && j < self.successors.len()
                 ==> {
                     // The owner's position occurs only at the start of the extended list.
-                    owner != self.successors[j].position()
+                    owner != self.successors[j]
                         && #[trigger] between(
                             owner,
-                            self.successors[i].position(),
-                            self.successors[j].position(),
+                            self.successors[i],
+                            self.successors[j],
                         )
                 }
             // TODO existence of a live host can probably be proven elsewhere as a lemma
@@ -118,8 +104,16 @@ impl HostState {
         self.pending_request.is_none() && self.next_request_id == 0
     }
 
+    /// Checks positions supplied by the initial state or by host registration.
+    pub(crate) closed spec fn has_valid_positions(&self) -> bool {
+        self.id.well_formed()
+            && self.predecessor.well_formed()
+            && forall |i: int| 0 <= i < self.successors.len()
+                ==> (#[trigger] self.successors[i]).well_formed()
+    }
+
     pub(crate) closed spec fn init(&self) -> bool {
-        !self.is_live && self.has_initial_request_state()
+        !self.is_live && self.has_initial_request_state() && self.has_valid_positions()
     }
 
     spec fn join(&self, hosts_before: Map<HostID, HostState>, contact: HostID) -> Option<Self> {
@@ -131,7 +125,7 @@ impl HostState {
                     if host.id == contact
                         && host.is_live
                         && host.successors.len() == R
-                        && between(contact.position(), self.id.position(), host.successors[0].position())
+                        && between(contact, self.id, host.successors[0])
                     => Some(Self {
                     is_live: true,
                     successors: host.successors,
@@ -221,7 +215,7 @@ impl HostState {
                 pending_request: None,
                 ..*self
             };
-            if between(self.id.position(), prdc.position(), src.position()) {
+            if between(self.id, prdc, src) {
                 Some(next.send_request(
                     prdc,
                     Message::StabilizeFromPredecessorReq { request_id: next.next_request_id },
@@ -316,7 +310,7 @@ impl HostState {
         if self.is_live && dst == self.id && src == self.predecessor
             && self.pending_request == Some((src, Message::RectifyRequest { request_id, candidate }))
         {
-            let predecessor = if between(self.predecessor.position(), candidate.position(), self.id.position()) {
+            let predecessor = if between(self.predecessor, candidate, self.id) {
                 candidate
             } else {
                 self.predecessor
@@ -324,6 +318,21 @@ impl HostState {
             Some(Self { predecessor, pending_request: None, ..*self })
         } else {
             None
+        }
+    }
+
+    /// Handles a timeout from a pending query.
+    /// Does not check whether the timed-out peer is actually dead.
+    spec fn handle_timeout(&self, peer: HostID) -> Option<Self> {
+        match (self.is_live, self.pending_request) {
+            (true, Some((src, msg))) => {
+                if src != peer { None } else {
+                    match msg {
+                        _ => None,
+                    }
+                }
+            },
+            _ => None
         }
     }
 
