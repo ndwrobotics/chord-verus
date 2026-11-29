@@ -11,7 +11,11 @@ mod convergence;
 #[cfg(verus_keep_ghost)]
 mod invariant;
 #[cfg(verus_keep_ghost)]
+mod preservation;
+#[cfg(verus_keep_ghost)]
 mod proofs;
+#[cfg(verus_keep_ghost)]
+mod topology;
 
 verus! {
 
@@ -29,7 +33,8 @@ impl SpecState {
 
     spec fn is_best_succ(self, host: HostID, i: int) -> bool {
         let succs: Seq<HostID> = self.host_states.index(host).successors();
-        0 <= i < succs.len() && self.is_member(succs[i]) && forall |j: nat| {0 <= j < i ==> !self.is_member(succs[j as int])}
+        0 <= i < succs.len() && self.is_member(succs[i])
+            && forall |j: int| 0 <= j < i ==> !self.is_member(#[trigger] succs[j])
     }
 
     pub(crate) closed spec fn best_succ(self, host: HostID) -> Option<HostID> {
@@ -107,41 +112,39 @@ impl SpecState {
             })
     }
 
+    spec fn registers_host(self, prev: Self, id: HostID) -> bool {
+        let new_host = self.host_states.index(id);
+        !prev.host_states.contains_key(id) && self.host_states.contains_key(id)
+            && new_host.id() == id && new_host.init()
+            && self.host_states == prev.host_states.insert(id, new_host)
+            && self.network == prev.network
+    }
+
+    spec fn updates_host(
+        self, prev: Self, id: HostID, received: Option<Packet>, sent: Option<Packet>,
+    ) -> bool {
+        let new_host = self.host_states.index(id);
+        prev.host_states.contains_key(id) && self.host_states.contains_key(id)
+            && new_host.id() == id
+            && new_host.step(&prev.host_states.index(id), prev.host_states, received, sent)
+            && self.host_states == prev.host_states.insert(id, new_host)
+            // A failure must preserve live successors for survivors and the principal threshold.
+            && ((prev.is_member(id) && !self.is_member(id)) ==> self.invariant())
+            // Add sent packets to the network and receive only packets already present.
+            && self.network == match sent {
+                Some(packet) => prev.network.insert(packet),
+                None => prev.network,
+            }
+            && match received {
+                Some(packet) => prev.network.contains(packet),
+                None => true,
+            }
+    }
+
     spec fn next(self, prev: SpecState) -> bool {
-        // Register a host that is absent from the pre-state.
-        (exists |id: HostID| {
-            !prev.host_states.contains_key(id) && self.host_states.contains_key(id) && {
-                let new_host = self.host_states.index(id);
-                new_host.id() == id
-                    && new_host.init()
-                    && self.host_states == prev.host_states.insert(id, new_host)
-                    && self.network == prev.network
-            }
-        })
-        // Apply the transition to the host stored under the same ID in both maps.
-        || (exists |id: HostID, received_packet: Option<Packet>, sent_packet: Option<Packet>| {
-            prev.host_states.contains_key(id) && self.host_states.contains_key(id) && {
-                let new_host = self.host_states.index(id);
-                new_host.id() == id
-                    && #[trigger] self.host_states.index(id).step(
-                        &prev.host_states.index(id), prev.host_states, received_packet, sent_packet,
-                    )
-                    && self.host_states == prev.host_states.insert(id, new_host)
-                    // A failure must preserve live successors for survivors and the principal threshold.
-                    && ((prev.is_member(id) && !self.is_member(id))
-                        ==> (self.one_live_successor() && self.sufficient_principals()))
-                    // Add sent packets to the network and receive only packets already present.
-                    && self.network == match sent_packet {
-                        Some(packet) => prev.network.insert(packet),
-                        None => prev.network,
-                    }
-                    && match received_packet {
-                        Some(packet) => prev.network.contains(packet),
-                        None => true,
-                    }
-            }
-        })
-        // Stutter (no state change)
+        (exists |id: HostID| self.registers_host(prev, id))
+        || (exists |id: HostID, received: Option<Packet>, sent: Option<Packet>|
+            self.updates_host(prev, id, received, sent))
         || self == prev
     }
 

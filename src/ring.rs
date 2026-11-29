@@ -48,4 +48,49 @@ pub open(crate) spec fn between(
     }
 }
 
+/// Linear order starting at `cut` and continuing clockwise. Use the full
+/// `u64` range so the order also applies to unconstrained spec values.
+pub(crate) open spec fn clockwise_rank(cut: HostID, id: HostID) -> int {
+    let difference = id.value as int - cut.value as int;
+    if difference >= 0 { difference } else { difference + 0x1_0000_0000_0000_0000 }
+}
+
+pub(crate) proof fn clockwise_order(cut: HostID, start: HostID, middle: HostID, end: HostID)
+    ensures
+        between(start, middle, end) == {
+            let a = clockwise_rank(cut, start);
+            let b = clockwise_rank(cut, middle);
+            let c = clockwise_rank(cut, end);
+            if a < c { a < b < c } else { a < b || b < c }
+        },
+{
+}
+
+pub(crate) proof fn unskipped_arc_advances(cut: HostID, start: HostID, end: HostID)
+    requires
+        end != cut,
+        !between(start, cut, end),
+    ensures
+        clockwise_rank(cut, start) < clockwise_rank(cut, end),
+{
+    clockwise_order(cut, start, cut, end);
+}
+
+pub(crate) proof fn consecutive_positions_skip_none(start: HostID, candidate: HostID)
+    requires
+        start.well_formed(),
+        candidate.well_formed(),
+    ensures
+        start.clockwise_next().well_formed(),
+        !between(start, candidate, start.clockwise_next()),
+{
+    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+    let modulus = (1u64 << M) as int;
+    if start.value as int + 1 == modulus {
+        vstd::arithmetic::div_mod::lemma_mod_self_0(modulus);
+    } else {
+        vstd::arithmetic::div_mod::lemma_small_mod(start.value as nat + 1, modulus as nat);
+    }
+}
+
 }

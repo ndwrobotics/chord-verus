@@ -41,6 +41,16 @@ pub struct Packet {
     msg: Message,
 }
 
+impl Packet {
+    pub(crate) closed spec fn stabilization_reply(self) -> Option<(HostID, Seq<HostID>)> {
+        match self.msg {
+            Message::StabilizeFromSuccessorReply { succ_list, .. }
+            | Message::StabilizeFromPredecessorReply { succ_list, .. } => Some((self.src, succ_list)),
+            _ => None,
+        }
+    }
+}
+
 
 pub struct HostState {
     id: HostID,
@@ -102,6 +112,14 @@ impl HostState {
 
     pub(crate) closed spec fn has_initial_request_state(&self) -> bool {
         self.pending_request.is_none() && self.next_request_id == 0
+    }
+
+    pub(crate) closed spec fn pending_stabilization_is_closer(&self) -> bool {
+        match self.pending_request {
+            Some((peer, Message::StabilizeFromPredecessorReq { .. })) =>
+                self.successors.len() > 0 && between(self.id, peer, self.successors[0]),
+            _ => true,
+        }
     }
 
     /// Checks positions supplied by the initial state or by host registration.

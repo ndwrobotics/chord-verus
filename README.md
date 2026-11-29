@@ -21,10 +21,15 @@ A Verus model of Chord ring maintenance, written in Rust.
   monotonicity and transition scenarios for join, stabilize, and rectify. A
   [system lemma](src/system/proofs.rs) connects changes to registered hosts to
   valid host steps.
-- Open proof obligations include establishing and preserving the system invariant,
-  deriving `NoDuplicates`, `OrderedSuccessorLists`, and `ConnectedAppendages`
-  from it, and proving convergence. See the [project assumptions](ASSUMPTIONS.md)
-  for the state representation conditions and the convergence progress premise.
+- Verus checks that Zave's invariant implies `NoDuplicates` and
+  `OrderedSuccessorLists` for fixed-length lists, and implies `AtLeastOneRing`,
+  `AtMostOneRing`, `OrderedRing`, and `ConnectedAppendages`.
+  [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
+- Verus checks initialization from `SpecState::init` and preservation for
+  non-join steps when list-changing stabilization replies carry the current
+  successor list of a live peer. Join, unrestricted stabilization replies,
+  and convergence remain open. [Preservation proof](src/system/preservation.rs) ·
+  [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
 - [`src/implementation/`](src/implementation/) is a scaffold for the executable
   protocol and its refinement proofs.
 

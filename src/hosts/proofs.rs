@@ -4,6 +4,70 @@ use vstd::prelude::*;
 
 verus! {
 
+impl HostState {
+    pub(crate) proof fn valid_id_and_successors(&self)
+        requires self.has_valid_positions(),
+        ensures
+            self.id().well_formed(),
+            forall |i: int| 0 <= i < self.successors().len()
+                ==> (#[trigger] self.successors()[i]).well_formed(),
+    {
+    }
+
+    pub(crate) proof fn registration_is_inactive(&self)
+        requires self.init(),
+        ensures !self.is_live(), self.pending_stabilization_is_closer(),
+    {
+    }
+
+    pub(crate) proof fn initial_request_state_has_closer_pending_stabilization(&self)
+        requires self.has_initial_request_state(),
+        ensures self.pending_stabilization_is_closer(),
+    {
+    }
+
+    pub(crate) proof fn step_keeps_closer_pending_stabilization(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, received: Option<Packet>,
+        sent: Option<Packet>,
+    )
+        requires
+            prev.pending_stabilization_is_closer(),
+            self.step(prev, hosts, received, sent),
+        ensures self.pending_stabilization_is_closer(),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+    }
+
+    pub(crate) proof fn live_step_successor_effect(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, received: Option<Packet>,
+        sent: Option<Packet>,
+    )
+        requires
+            prev.is_live(),
+            self.is_live(),
+            prev.pending_stabilization_is_closer(),
+            self.step(prev, hosts, received, sent),
+        ensures
+            self.successors() == prev.successors() || (
+                prev.successors().len() > 0 && (
+                    if received.is_none() {
+                        let old_head = prev.successors()[0];
+                        !(hosts.contains_key(old_head) && hosts.index(old_head).is_live())
+                            && self.successors()
+                                == prev.successors().skip(1).push(prev.successors().last().clockwise_next())
+                    } else {
+                        received.unwrap().stabilization_reply() matches Some((peer, snapshot))
+                            && (peer == prev.successors()[0]
+                                || between(prev.id(), peer, prev.successors()[0]))
+                            && snapshot.len() == R
+                            && self.successors() == seq![peer] + snapshot.take((R - 1) as int)
+                    }
+                )
+            ),
+    {
+    }
+}
+
 proof fn host_step_preserves_request_sequence(
     prev: HostState,
     next: HostState,
