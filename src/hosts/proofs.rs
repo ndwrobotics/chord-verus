@@ -15,7 +15,10 @@ proof fn host_step_preserves_request_sequence(
     ensures next.id == prev.id, next.next_request_id >= prev.next_request_id,
 {
     let hosts_after = hosts_before.insert(next.id, next);
-    if received.is_none() && sent.is_none() && prev.fail(hosts_after, next) != Some(next) {
+    if received.is_none() && sent.is_none()
+        && prev.handle_timeout(hosts_before) != Some((next, sent))
+        && prev.fail(hosts_after, next) != Some(next)
+    {
         let contact = choose |contact: HostID|
             prev.join(hosts_before, contact) == Some(next);
         assert(prev.join(hosts_before, contact) == Some(next));
@@ -67,6 +70,45 @@ proof fn join_uses_live_pre_state_contact() {
     assert(outside_interval.join(hosts, contact).is_none());
 }
 
+proof fn successor_timeout_retries_across_wraparound() {
+    assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+    let first = HostID { value: 5 };
+    let second = HostID { value: 8 };
+    let last = HostID { value: 0x7fff_ffff_ffff_ffff };
+    let zero = HostID { value: 0 };
+    let one = HostID { value: 1 };
+    let host = HostState {
+        id: HostID { value: 2 },
+        is_live: true,
+        successors: seq![first, second, last],
+        predecessor: last,
+        pending_request: None,
+        next_request_id: 0,
+    };
+    let first_host = HostState { id: first, ..host };
+    let last_host = HostState { id: last, ..host };
+    let hosts = Map::empty().insert(first, first_host).insert(last, last_host);
+    let (waiting, _) = host.stabilize_from_successor_req().unwrap();
+    assert(waiting.handle_timeout(hosts).is_none());
+
+    let hosts = hosts.insert(first, HostState { is_live: false, ..first_host });
+    let (retry, sent) = waiting.handle_timeout(hosts).unwrap();
+    assert(retry.successors =~= seq![second, last, zero]);
+    let request = Message::StabilizeFromSuccessorReq { request_id: 1 };
+    assert(sent == Some(Packet { src: host.id, dst: second, msg: request }));
+    assert(retry.pending_request == Some((second, request)));
+    assert(retry.next_request_id == 2);
+    assert(retry.predecessor == host.predecessor);
+    assert(retry.step(&waiting, hosts, None, sent));
+
+    let (retry_again, sent_again) = retry.handle_timeout(hosts).unwrap();
+    assert(retry_again.successors =~= seq![last, zero, one]);
+    let request = Message::StabilizeFromSuccessorReq { request_id: 2 };
+    assert(sent_again == Some(Packet { src: host.id, dst: last, msg: request }));
+    assert(retry_again.step(&retry, hosts, None, sent_again));
+    assert(retry_again.handle_timeout(hosts).is_none());
+}
+
 proof fn stabilize_from_successor_across_wraparound() {
     assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
     let first = HostID { value: 2 };
@@ -109,6 +151,11 @@ proof fn stabilize_from_successor_across_wraparound() {
     }));
     assert(next.step(&waiting, Map::empty(), Some(reply), sent));
     assert(next.pending_request == Some((candidate, sent.unwrap().msg)));
+
+    let (timed_out, notification) = next.handle_timeout(Map::empty()).unwrap();
+    assert(timed_out == (HostState { pending_request: None, ..next }));
+    assert(notification == Some(Packet { src: host.id, dst: first, msg: Message::RectifyTrigger }));
+    assert(timed_out.step(&next, Map::empty(), None, notification));
 
     let closer = HostState { id: candidate, successors: seq![first, second, third], ..successor };
     let follow_up = sent.unwrap();
@@ -176,6 +223,13 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
     assert(waiting.step(&host, Map::empty(), Some(trigger), Some(request)));
     assert(predecessor.step(&predecessor, Map::empty(), Some(request), Some(response)));
     assert(next.step(&waiting, Map::empty(), Some(response), None));
+    let hosts = Map::empty().insert(predecessor.id, predecessor);
+    assert(waiting.handle_timeout(hosts).is_none());
+    let dead = HostState { is_live: false, ..predecessor };
+    let hosts = hosts.insert(predecessor.id, dead);
+    let timed_out = HostState { predecessor: candidate, pending_request: None, ..waiting };
+    assert(waiting.handle_timeout(hosts) == Some((timed_out, None)));
+    assert(timed_out.step(&waiting, hosts, None, None));
     let old_position = predecessor.id.value;
     let candidate_position = candidate.value;
     let host_position = host.id.value;

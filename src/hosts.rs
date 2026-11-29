@@ -321,23 +321,42 @@ impl HostState {
         }
     }
 
-    /// Handles a timeout from a pending query.
-    /// Does not check whether the timed-out peer is actually dead.
-    spec fn handle_timeout(&self, peer: HostID) -> Option<Self> {
-        match (self.is_live, self.pending_request) {
-            (true, Some((src, msg))) => {
-                if src != peer { None } else {
-                    match msg {
-                        _ => None,
-                    }
+    /// Times out the outstanding query when its peer is absent or dead.
+    spec fn handle_timeout(
+        &self,
+        hosts_before: Map<HostID, HostState>,
+    ) -> Option<(Self, Option<Packet>)> {
+        match self.pending_request {
+            Some((peer, request)) if self.is_live
+                && !(hosts_before.contains_key(peer) && hosts_before.index(peer).is_live) => {
+                let idle = Self { pending_request: None, ..*self };
+                match request {
+                    Message::StabilizeFromSuccessorReq { .. }
+                        if self.successors.len() > 0 && peer == self.successors[0] => {
+                        let padding = self.successors.last().clockwise_next();
+                        let next = Self { successors: self.successors.skip(1).push(padding), ..idle };
+                        next.stabilize_from_successor_req()
+                    },
+                    Message::StabilizeFromPredecessorReq { .. } if self.successors.len() > 0 => {
+                        Some((idle, Some(Packet {
+                            src: self.id,
+                            dst: self.successors[0],
+                            msg: Message::RectifyTrigger,
+                        })))
+                    },
+                    Message::RectifyRequest { candidate, .. } if peer == self.predecessor => {
+                        Some((Self { predecessor: candidate, ..idle }, None))
+                    },
+                    _ => None,
                 }
             },
-            _ => None
+            _ => None,
         }
     }
 
     /// Checks whether an enabled action takes `prev` to `self` with these packets.
     /// Joins read the pre-state map, and failures check the map after updating this host.
+    /// A timeout reads the pre-state map and consumes no incoming packet.
     pub(crate) closed spec fn step(
         &self,
         prev: &Self,
@@ -345,7 +364,8 @@ impl HostState {
         received: Option<Packet>,
         sent: Option<Packet>,
     ) -> bool {
-        match (received, sent) {
+        (received.is_none() && prev.handle_timeout(hosts_before) == Some((*self, sent)))
+        || match (received, sent) {
             (None, None) => {
                 let hosts_after = hosts_before.insert(self.id, *self);
                 prev.fail(hosts_after, *self) == Some(*self)

@@ -21,6 +21,10 @@ impl HostID {
         Self { value: (value % (1u64 << M)) as u64 }
     }
 
+    pub(crate) open spec fn clockwise_next(self) -> Self {
+        Self { value: ((self.value as int + 1) % ((1u64 << M) as int)) as u64 }
+    }
+
     pub fn new(value: u64) -> (out: Self)
         ensures out == Self::from_raw(value),
     {
