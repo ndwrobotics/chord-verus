@@ -108,6 +108,10 @@ impl HostState {
         self.successors
     }
 
+    pub(crate) closed spec fn predecessor(&self) -> HostID {
+        self.predecessor
+    }
+
     /// Compares the full host state, including the order of successors.
     pub open spec fn eq(&self, other: &Self) -> bool {
         *self == *other

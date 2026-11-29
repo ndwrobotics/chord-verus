@@ -58,6 +58,15 @@ impl SpecState {
 
 }
 
-type SystemExecution = spec_fn(nat) -> SpecState;
+struct SpecExecution {
+    trace: spec_fn(nat) -> SpecState,
+}
+
+impl SpecExecution {
+    spec fn is_valid(self) -> bool {
+        (self.trace)(0).init()
+            && forall |t: nat| #[trigger] (self.trace)(t + 1).next((self.trace)(t))
+    }
+}
 
 }

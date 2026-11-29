@@ -19,3 +19,7 @@ A join reads a live contact's successor list from the pre-state. The contact's m
 ## State representation for Zave's invariant
 
 Zave's model assumes each live member has exactly `R` successor entries and that each identifier position denotes a unique node. The fixed length is used to derive successor-list properties from the `R + 1` principal threshold. The system predicate uses each live map entry's key as the member's identity, so the key must match the stored host's ID. It checks the stored successor lists and counts principal ring positions once because distinct `HostID`s can share a position. Future proofs applying Zave's results need to establish the fixed list length and the correspondence between host IDs and ring positions for the modeled members and successor references. [System invariant](src/system/invariant.rs) · [Zave, §§ II, III-A, and VI](https://arxiv.org/pdf/1610.01140)
+
+## Execution traces for convergence
+
+`SpecExecution::is_valid` requires a trace to start in `SpecState::init` and each pair of consecutive states to satisfy `SpecState::next`. `eventually_ideal` uses this premise so that adding or losing a live member between consecutive states represents a join or failure of the modeled protocol. Registration starts the host as non-live, and a failure of an already-dead host leaves membership unchanged. The validity premise permits infinite stuttering. A convergence proof still needs progress assumptions. [System execution](src/system.rs) · [Convergence predicate](src/system/invariant.rs)
