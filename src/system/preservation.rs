@@ -1,4 +1,4 @@
-use super::SpecState;
+use super::{SpecState, SystemAction};
 use crate::{
     hosts::{Packet, R},
     ring::{between, clockwise_order, consecutive_positions_skip_none, HostID},
@@ -36,14 +36,19 @@ impl SpecState {
     /// host's list, it must provide the live peer's current list, as in Zave's
     /// atomic query abstraction.
     pub(super) closed spec fn next_non_join_with_current_replies(self, prev: Self) -> bool {
-        self == prev
-            || (exists |id: HostID| self.registers_host(prev, id))
-            || (exists |id: HostID, received: Option<Packet>, sent: Option<Packet>|
-                self.updates_host(prev, id, received, sent)
-                    && (self.is_member(id) ==> prev.is_member(id))
+        exists |label: SystemAction| #[trigger] self.non_join_action_with_current_replies(prev, label)
+    }
+
+    spec fn non_join_action_with_current_replies(self, prev: Self, label: SystemAction) -> bool {
+        self.next_with_action(prev, label) && match label {
+            SystemAction::Host { id, action, .. } => {
+                (self.is_member(id) ==> prev.is_member(id))
                     && (self.is_member(id) && self.host_states.index(id).successors()
                         != prev.host_states.index(id).successors()
-                        ==> prev.has_current_stabilization_reply(received)))
+                        ==> prev.has_current_stabilization_reply(action.received_packet()))
+            },
+            _ => true,
+        }
     }
 
     pub(super) proof fn init_establishes_invariant(self)
@@ -71,48 +76,50 @@ impl SpecState {
     {
         broadcast use vstd::map::group_map_lemmas;
 
-        if self == prev {
+        let label = choose |label: SystemAction| #[trigger] self.non_join_action_with_current_replies(prev, label);
+        assert(self.next_with_action(prev, label));
+        let (id, action, sent) = match label {
+            SystemAction::Stutter => return,
+            SystemAction::Register { id } => {
+                self.host_states.index(id).registration_is_inactive();
+                self.preserve_invariant_with_same_members(prev, id);
+                return;
+            },
+            SystemAction::Host { id, action, sent, .. } => (id, action, sent),
+        };
+        if action is DiscardStaleReply {
+            self.stale_reply_discard_stutters(prev, id, action, sent);
             return;
         }
-        if exists |id: HostID| self.registers_host(prev, id) {
-            let id = choose |id: HostID| self.registers_host(prev, id);
-            self.host_states.index(id).registration_is_inactive();
-            self.preserve_invariant_with_same_members(prev, id);
+        if prev.is_member(id) && !self.is_member(id) {
+            // Failure's system guard gives the invariant in the post-state.
+            assert(self.invariant());
+            assert forall |survivor: HostID| #[trigger] self.is_member(survivor)
+                implies self.live_host_well_formed(survivor) by {
+                assert(survivor != id);
+                assert(self.host_states.index(survivor) == prev.host_states.index(survivor));
+                assert(prev.is_member(survivor));
+            }
         } else {
-            let (id, received, sent) = choose |id: HostID, received: Option<Packet>, sent: Option<Packet>|
-                self.updates_host(prev, id, received, sent)
-                    && (self.is_member(id) ==> prev.is_member(id))
-                    && (self.is_member(id) && self.host_states.index(id).successors()
-                        != prev.host_states.index(id).successors()
-                        ==> prev.has_current_stabilization_reply(received));
-            if prev.is_member(id) && !self.is_member(id) {
-                // Failure's system guard gives the invariant in the post-state.
-                assert(self.invariant());
-                assert forall |survivor: HostID| #[trigger] self.is_member(survivor)
-                    implies self.live_host_well_formed(survivor) by {
-                    assert(survivor != id);
-                    assert(self.host_states.index(survivor) == prev.host_states.index(survivor));
-                    assert(prev.is_member(survivor));
-                }
-            } else {
-                if self.is_member(id) {
-                    let old_host = prev.host_states.index(id);
-                    let new_host = self.host_states.index(id);
-                    new_host.step_keeps_closer_pending_stabilization(
-                        &old_host, prev.host_states, received, sent,
-                    );
-                    new_host.live_step_successor_effect(&old_host, prev.host_states, received, sent);
-                    if old_host.successors() != new_host.successors() {
-                        if let Some(packet) = received {
-                            let (peer, _) = packet.stabilization_reply().unwrap();
-                            self.stabilization_reply_preserves_list(prev, id, peer);
-                        } else {
-                            self.successor_timeout_preserves_list(prev, id);
-                        }
+            if self.is_member(id) {
+                let old_host = prev.host_states.index(id);
+                let new_host = self.host_states.index(id);
+                let received = action.received_packet();
+                new_host.action_projects_to_step(&old_host, prev.host_states, action, sent);
+                new_host.step_keeps_closer_pending_stabilization(
+                    &old_host, prev.host_states, received, sent,
+                );
+                new_host.live_step_successor_effect(&old_host, prev.host_states, received, sent);
+                if old_host.successors() != new_host.successors() {
+                    if let Some(packet) = received {
+                        let (peer, _) = packet.stabilization_reply().unwrap();
+                        self.stabilization_reply_preserves_list(prev, id, peer);
+                    } else {
+                        self.successor_timeout_preserves_list(prev, id);
                     }
                 }
-                self.preserve_invariant_with_same_members(prev, id);
             }
+            self.preserve_invariant_with_same_members(prev, id);
         }
     }
 

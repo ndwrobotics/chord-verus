@@ -51,6 +51,24 @@ impl Packet {
     }
 }
 
+pub(crate) ghost enum HostAction {
+    Join { contact: HostID },
+    Fail,
+    StartStabilize,
+    Timeout,
+    HandlePacket { packet: Packet },
+    DiscardStaleReply { packet: Packet },
+}
+
+impl HostAction {
+    pub(crate) closed spec fn received_packet(self) -> Option<Packet> {
+        match self {
+            Self::HandlePacket { packet } | Self::DiscardStaleReply { packet } => Some(packet),
+            _ => None,
+        }
+    }
+}
+
 
 pub struct HostState {
     id: HostID,
@@ -372,9 +390,8 @@ impl HostState {
         }
     }
 
-    /// Checks whether an enabled action takes `prev` to `self` with these packets.
-    /// Joins read the pre-state map, and failures check the map after updating this host.
-    /// A timeout reads the pre-state map and consumes no incoming packet.
+    /// Checks whether a protocol step with these packets can explain the host transition.
+    /// Discarding a stale reply projects to stuttering at the system level.
     pub(crate) closed spec fn step(
         &self,
         prev: &Self,
@@ -382,18 +399,31 @@ impl HostState {
         received: Option<Packet>,
         sent: Option<Packet>,
     ) -> bool {
-        (received.is_none() && prev.handle_timeout(hosts_before) == Some((*self, sent)))
-        || match (received, sent) {
-            (None, None) => {
+        exists |action: HostAction| {
+            !(action is DiscardStaleReply)
+                && action.received_packet() == received
+                && #[trigger] self.step_with_action(prev, hosts_before, action, sent)
+        }
+    }
+
+    /// Checks the selected action against the host transition.
+    pub(crate) closed spec fn step_with_action(
+        &self,
+        prev: &Self,
+        hosts_before: Map<HostID, HostState>,
+        action: HostAction,
+        sent: Option<Packet>,
+    ) -> bool {
+        match action {
+            HostAction::Join { contact } => sent.is_none() && prev.join(hosts_before, contact) == Some(*self),
+            HostAction::Fail => {
                 let hosts_after = hosts_before.insert(self.id, *self);
-                prev.fail(hosts_after, *self) == Some(*self)
-                    || (exists |contact: HostID|
-                        #[trigger] prev.join(hosts_before, contact) == Some(*self))
+                sent.is_none() && prev.fail(hosts_after, *self) == Some(*self)
             },
-            (None, Some(packet)) => {
-                prev.stabilize_from_successor_req() == Some((*self, Some(packet)))
-            },
-            (Some(Packet { src, dst, msg }), _) => match msg {
+            HostAction::StartStabilize => sent.is_some()
+                && prev.stabilize_from_successor_req() == Some((*self, sent)),
+            HostAction::Timeout => prev.handle_timeout(hosts_before) == Some((*self, sent)),
+            HostAction::HandlePacket { packet: Packet { src, dst, msg } } => match msg {
                 Message::StabilizeFromSuccessorReq { request_id } => {
                     self.eq(prev) && sent.is_some()
                         && prev.stabilize_from_successor_response(src, dst, request_id) == sent
@@ -423,7 +453,37 @@ impl HostState {
                 },
                 _ => false,
             },
+            HostAction::DiscardStaleReply { packet } => {
+                self.eq(prev) && sent.is_none() && prev.is_stale_reply(packet)
+            },
         }
+    }
+
+    spec fn is_stale_reply(&self, packet: Packet) -> bool {
+        let request = match packet.msg {
+            Message::StabilizeFromSuccessorReply { request_id, .. } =>
+                Some(Message::StabilizeFromSuccessorReq { request_id }),
+            Message::StabilizeFromPredecessorReply { request_id, .. } =>
+                Some(Message::StabilizeFromPredecessorReq { request_id }),
+            Message::RectifyResponse { request_id, candidate } =>
+                Some(Message::RectifyRequest { request_id, candidate }),
+            _ => None,
+        };
+        self.is_live && packet.dst == self.id && request.is_some()
+            && self.pending_request != Some((packet.src, request.unwrap()))
+    }
+
+    pub(crate) proof fn action_projects_to_step(
+        &self, prev: &Self, hosts_before: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+    )
+        requires self.step_with_action(prev, hosts_before, action, sent),
+        ensures
+            if action is DiscardStaleReply {
+                self.eq(prev) && sent.is_none()
+            } else {
+                self.step(prev, hosts_before, action.received_packet(), sent)
+            },
+    {
     }
 
 }
