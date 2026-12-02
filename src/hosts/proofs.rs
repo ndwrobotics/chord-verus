@@ -78,15 +78,12 @@ proof fn host_step_preserves_request_sequence(
     requires next.step(&prev, hosts_before, received, sent),
     ensures next.id == prev.id, next.next_request_id >= prev.next_request_id,
 {
-    let hosts_after = hosts_before.insert(next.id, next);
-    if received.is_none() && sent.is_none()
-        && prev.handle_timeout(hosts_before) != Some((next, sent))
-        && prev.fail(hosts_after, next) != Some(next)
-    {
-        let contact = choose |contact: HostID|
-            prev.join(hosts_before, contact) == Some(next);
-        assert(prev.join(hosts_before, contact) == Some(next));
-    }
+    let action = choose |action: HostAction| {
+        !(action is DiscardStaleReply)
+            && action.received_packet() == received
+            && #[trigger] next.step_with_action(&prev, hosts_before, action, sent)
+    };
+    assert(next.step_with_action(&prev, hosts_before, action, sent));
 }
 
 proof fn join_uses_live_pre_state_contact() {
@@ -119,6 +116,7 @@ proof fn join_uses_live_pre_state_contact() {
     };
 
     assert(joining.join(hosts, contact) == Some(joined));
+    assert(joined.step_with_action(&joining, hosts, HostAction::Join { contact }, None));
     assert(joined.step(&joining, hosts, None, None));
 
     let self_only = Map::empty().insert(joining.id, joining);
@@ -163,13 +161,15 @@ proof fn successor_timeout_retries_across_wraparound() {
     assert(retry.pending_request == Some((second, request)));
     assert(retry.next_request_id == 2);
     assert(retry.predecessor == host.predecessor);
+    assert(retry.step_with_action(&waiting, hosts, HostAction::Timeout, sent));
+    assert(!retry.step_with_action(&waiting, hosts, HostAction::StartStabilize, sent));
     assert(retry.step(&waiting, hosts, None, sent));
 
     let (retry_again, sent_again) = retry.handle_timeout(hosts).unwrap();
     assert(retry_again.successors =~= seq![last, zero, one]);
     let request = Message::StabilizeFromSuccessorReq { request_id: 2 };
     assert(sent_again == Some(Packet { src: host.id, dst: last, msg: request }));
-    assert(retry_again.step(&retry, hosts, None, sent_again));
+    assert(retry_again.step_with_action(&retry, hosts, HostAction::Timeout, sent_again));
     assert(retry_again.handle_timeout(hosts).is_none());
 }
 
@@ -200,8 +200,10 @@ proof fn stabilize_from_successor_across_wraparound() {
     let (waiting, sent) = host.stabilize_from_successor_req().unwrap();
     let request = sent.unwrap();
     let reply = successor.stabilize_from_successor_response(request.src, request.dst, 0).unwrap();
-    assert(waiting.step(&host, Map::empty(), None, Some(request)));
-    assert(successor.step(&successor, Map::empty(), Some(request), Some(reply)));
+    assert(waiting.step_with_action(&host, Map::empty(), HostAction::StartStabilize, Some(request)));
+    assert(successor.step_with_action(
+        &successor, Map::empty(), HostAction::HandlePacket { packet: request }, Some(reply),
+    ));
     let (next, sent) = waiting.stabilize_from_successor_update(
         reply.src, reply.dst, 0, successor.successors, successor.predecessor,
     ).unwrap();
@@ -213,20 +215,22 @@ proof fn stabilize_from_successor_across_wraparound() {
         dst: candidate,
         msg: Message::StabilizeFromPredecessorReq { request_id: 1 },
     }));
-    assert(next.step(&waiting, Map::empty(), Some(reply), sent));
+    assert(next.step_with_action(&waiting, Map::empty(), HostAction::HandlePacket { packet: reply }, sent));
     assert(next.pending_request == Some((candidate, sent.unwrap().msg)));
 
     let (timed_out, notification) = next.handle_timeout(Map::empty()).unwrap();
     assert(timed_out == (HostState { pending_request: None, ..next }));
     assert(notification == Some(Packet { src: host.id, dst: first, msg: Message::RectifyTrigger }));
-    assert(timed_out.step(&next, Map::empty(), None, notification));
+    assert(timed_out.step_with_action(&next, Map::empty(), HostAction::Timeout, notification));
 
     let closer = HostState { id: candidate, successors: seq![first, second, third], ..successor };
     let follow_up = sent.unwrap();
     let reply = closer.stabilize_from_predecessor_response(
         follow_up.src, follow_up.dst, 1,
     ).unwrap();
-    assert(closer.step(&closer, Map::empty(), Some(follow_up), Some(reply)));
+    assert(closer.step_with_action(
+        &closer, Map::empty(), HostAction::HandlePacket { packet: follow_up }, Some(reply),
+    ));
     let (stabilized, notification) = next.stabilize_from_predecessor_update(
         reply.src, reply.dst, 1, closer.successors,
     ).unwrap();
@@ -234,17 +238,21 @@ proof fn stabilize_from_successor_across_wraparound() {
     assert(stabilized.pending_request.is_none());
     let trigger = Packet { src: host.id, dst: candidate, msg: Message::RectifyTrigger };
     assert(notification == Some(trigger));
-    assert(stabilized.step(&next, Map::empty(), Some(reply), Some(trigger)));
+    assert(stabilized.step_with_action(
+        &next, Map::empty(), HostAction::HandlePacket { packet: reply }, Some(trigger),
+    ));
 
     let successor = HostState { predecessor: host.id, ..successor };
     let reply = successor.stabilize_from_successor_response(request.src, request.dst, 0).unwrap();
     let trigger = Packet { src: host.id, dst: successor.id, msg: Message::RectifyTrigger };
     let idle = HostState { successors: next.successors, pending_request: None, ..waiting };
-    assert(idle.step(&waiting, Map::empty(), Some(reply), Some(trigger)));
+    assert(idle.step_with_action(
+        &waiting, Map::empty(), HostAction::HandlePacket { packet: reply }, Some(trigger),
+    ));
 
     let (waiting_again, sent_again) = idle.stabilize_from_successor_req().unwrap();
     let request_again = sent_again.unwrap();
-    assert(waiting_again.step(&idle, Map::empty(), None, Some(request_again)));
+    assert(waiting_again.step_with_action(&idle, Map::empty(), HostAction::StartStabilize, Some(request_again)));
     assert(request_again.msg == (Message::StabilizeFromSuccessorReq { request_id: 1 }));
     assert forall |following: HostState, outgoing: Option<Packet>|
         !following.step(&waiting_again, Map::empty(), Some(reply), outgoing) by {};
@@ -252,7 +260,9 @@ proof fn stabilize_from_successor_across_wraparound() {
         request_again.src, request_again.dst, 1,
     ).unwrap();
     let idle_again = HostState { pending_request: None, ..waiting_again };
-    assert(idle_again.step(&waiting_again, Map::empty(), Some(reply_again), Some(trigger)));
+    assert(idle_again.step_with_action(
+        &waiting_again, Map::empty(), HostAction::HandlePacket { packet: reply_again }, Some(trigger),
+    ));
 }
 
 proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: HostID)
@@ -284,16 +294,20 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
         host.predecessor
     };
     let next = HostState { predecessor: predecessor_id, pending_request: None, ..waiting };
-    assert(waiting.step(&host, Map::empty(), Some(trigger), Some(request)));
-    assert(predecessor.step(&predecessor, Map::empty(), Some(request), Some(response)));
-    assert(next.step(&waiting, Map::empty(), Some(response), None));
+    assert(waiting.step_with_action(
+        &host, Map::empty(), HostAction::HandlePacket { packet: trigger }, Some(request),
+    ));
+    assert(predecessor.step_with_action(
+        &predecessor, Map::empty(), HostAction::HandlePacket { packet: request }, Some(response),
+    ));
+    assert(next.step_with_action(&waiting, Map::empty(), HostAction::HandlePacket { packet: response }, None));
     let hosts = Map::empty().insert(predecessor.id, predecessor);
     assert(waiting.handle_timeout(hosts).is_none());
     let dead = HostState { is_live: false, ..predecessor };
     let hosts = hosts.insert(predecessor.id, dead);
     let timed_out = HostState { predecessor: candidate, pending_request: None, ..waiting };
     assert(waiting.handle_timeout(hosts) == Some((timed_out, None)));
-    assert(timed_out.step(&waiting, hosts, None, None));
+    assert(timed_out.step_with_action(&waiting, hosts, HostAction::Timeout, None));
     let old_position = predecessor.id.value;
     let candidate_position = candidate.value;
     let host_position = host.id.value;
@@ -306,6 +320,12 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
         assert(next.predecessor == host.predecessor);
     }
     assert(!next.step(&next, Map::empty(), Some(response), None));
+    let discard = HostAction::DiscardStaleReply { packet: response };
+    assert(next.step_with_action(&next, Map::empty(), discard, None));
+    assert(!waiting.step_with_action(&waiting, Map::empty(), discard, None));
+    assert(!host.step_with_action(
+        &host, Map::empty(), HostAction::DiscardStaleReply { packet: trigger }, None,
+    ));
     assert(!host.step(&host, Map::empty(), Some(trigger), None));
     assert(!predecessor.step(&predecessor, Map::empty(), Some(request), None));
 }
