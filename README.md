@@ -30,8 +30,11 @@ A Verus model of Chord ring maintenance, written in Rust.
   successor list of a live peer. Join, unrestricted stabilization replies,
   and convergence remain open. [Preservation proof](src/system/preservation.rs) ·
   [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
-- [`src/implementation/`](src/implementation/) is a scaffold for the executable
-  protocol and its refinement proofs.
+- Verus checks that accepted [executable host transitions](src/implementation/mod.rs)
+  refine `HostState::step`. The [in-memory driver](src/implementation/driver.rs)
+  refines `SpecState::next` for ticks, packet delivery, and timeouts from a
+  supplied host map. It keeps sent packets for delivery by index and leaves the
+  state unchanged on ignored events and counter exhaustion.
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

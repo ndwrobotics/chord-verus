@@ -20,12 +20,16 @@ mod topology;
 verus! {
 
 
-ghost struct SpecState {
+pub(crate) ghost struct SpecState {
     host_states: Map<HostID, HostState>,
     network: Set<Packet>
 }
 
 impl SpecState {
+
+    pub(crate) closed spec fn from_parts(host_states: Map<HostID, HostState>, network: Set<Packet>) -> Self {
+        Self { host_states, network }
+    }
 
     spec fn is_member(self, id: HostID) -> bool {
         self.host_states.contains_key(id) && self.host_states.index(id).is_live()
@@ -141,11 +145,44 @@ impl SpecState {
             }
     }
 
-    spec fn next(self, prev: SpecState) -> bool {
+    pub(crate) closed spec fn next(self, prev: SpecState) -> bool {
         (exists |id: HostID| self.registers_host(prev, id))
         || (exists |id: HostID, received: Option<Packet>, sent: Option<Packet>|
             self.updates_host(prev, id, received, sent))
         || self == prev
+    }
+
+    pub(crate) proof fn stutter(self)
+        ensures self.next(self),
+    {
+    }
+
+    /// Lifts a maintenance step and its packet history into the system transition.
+    pub(crate) proof fn maintenance_step(
+        states: Map<HostID, HostState>, history: Set<Packet>, id: HostID,
+        next: HostState, received: Option<Packet>, sent: Option<Packet>,
+    )
+        requires
+            states.contains_key(id),
+            next.id() == id,
+            next.is_live() == states.index(id).is_live(),
+            next.step(&states.index(id), states, received, sent),
+            match received {
+                Some(packet) => history.contains(packet),
+                None => true,
+            },
+        ensures
+            Self::from_parts(states.insert(id, next), match sent {
+                Some(packet) => history.insert(packet),
+                None => history,
+            }).next(Self::from_parts(states, history)),
+    {
+        let prev = Self::from_parts(states, history);
+        let after = Self::from_parts(states.insert(id, next), match sent {
+            Some(packet) => history.insert(packet),
+            None => history,
+        });
+        assert(after.updates_host(prev, id, received, sent));
     }
 
 }

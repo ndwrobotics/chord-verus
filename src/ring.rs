@@ -7,6 +7,7 @@ verus! {
 pub const M: u64 = 63; // Bit length of ring positions
 
 /// A node identifier or reference on the ring, including references to failed nodes.
+#[derive(Clone, Copy)]
 pub struct HostID {
     pub(crate) value: u64,
 }
@@ -23,6 +24,19 @@ impl HostID {
 
     pub(crate) open spec fn clockwise_next(self) -> Self {
         Self { value: ((self.value as int + 1) % ((1u64 << M) as int)) as u64 }
+    }
+
+    pub(crate) fn clockwise_next_exec(self) -> (out: Self)
+        ensures out == self.clockwise_next(),
+    {
+        let modulus = 1u64 << M;
+        assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+        let reduced = self.value % modulus;
+        proof {
+            vstd::arithmetic::div_mod::lemma_add_mod_noop(self.value as int, 1, modulus as int);
+            vstd::arithmetic::div_mod::lemma_mod_bound(self.value as int, modulus as int);
+        }
+        Self::new(reduced + 1)
     }
 
     pub fn new(value: u64) -> (out: Self)
@@ -43,6 +57,16 @@ pub open(crate) spec fn between(
 {
     if start.value < end.value {
         start.value < candidate.value < end.value
+    } else {
+        start.value < candidate.value || candidate.value < end.value
+    }
+}
+
+pub(crate) fn between_exec(start: HostID, candidate: HostID, end: HostID) -> (result: bool)
+    ensures result == between(start, candidate, end),
+{
+    if start.value < end.value {
+        start.value < candidate.value && candidate.value < end.value
     } else {
         start.value < candidate.value || candidate.value < end.value
     }
@@ -93,4 +117,24 @@ pub(crate) proof fn consecutive_positions_skip_none(start: HostID, candidate: Ho
     }
 }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostID, M, between_exec};
+
+    #[test]
+    fn equal_arc_endpoints_make_a_full_turn_excluding_the_endpoint() {
+        let modulus = 1u64 << M;
+        let endpoint = HostID::new(5);
+
+        for raw in [0, 4, 6, modulus - 1] {
+            assert!(between_exec(endpoint, HostID::new(raw), endpoint));
+        }
+        for raw in [5, modulus + 5] {
+            let candidate = HostID::new(raw);
+            assert_eq!(candidate.value, endpoint.value);
+            assert!(!between_exec(endpoint, candidate, endpoint));
+        }
+    }
 }

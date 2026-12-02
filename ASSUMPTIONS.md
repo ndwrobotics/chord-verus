@@ -8,9 +8,17 @@ Each `RingPosition` keeps its `next_request_id` across failures and rejoins. `Sp
 
 Reply handlers match the sender and request ID against the pending request. Reusing an ID could let a delayed reply from before a failure match a new request to the same peer. The host model represents persistence through its state transitions, and `host_step_preserves_request_sequence` proves the counter never decreases across those transitions. `SpecState::next` applies each existing host's transition to its stored pre-state. [Host model](src/hosts.rs) · [Host proofs](src/hosts/proofs.rs) · [System transition](src/system.rs)
 
+The executable host uses a `u64` counter. A step that sends a fresh query requires the counter to be strictly below `u64::MAX` so it can commit the increment without wrapping. `send_request` reports `CounterExhausted` without returning any new state or packet when the increment would overflow. Reply steps that echo an ID do not consume a fresh ID. [Executable host transitions](src/implementation/mod.rs)
+
 ## Timeouts detect dead peers
 
 An outstanding query can time out only if its destination is absent or non-live in the pre-state host map. This encodes Zave's perfect failure detection assumption. It lets stabilization discard a failed successor and rectify replace a failed predecessor. `HostState::step` models a timeout as a local action on the current pending request, with any retry or notification sent in that step. The model abstracts away timer delivery and elapsed time. When the first successor is dropped, the old tail position plus one modulo `2^M` fills the final slot so the new tail edge cannot skip a principal. [Host model](src/hosts.rs) · [Ring positions](src/ring.rs) · [Zave, §§ II, III-D and VII-A](https://arxiv.org/pdf/1610.01140)
+
+The caller supplies the host and request ID captured when scheduling a timer, and the in-memory driver supplies the pre-state host map. The host checks the ID and the peer's liveness before applying the timeout. Timer events for retired requests are ignored. [Driver events](src/implementation/driver.rs) · [Timeout handler](src/implementation/mod.rs)
+
+## Packet delivery in the executable driver
+
+The driver exposes delivery by index into its append-only history of packets emitted by host steps. Indices stay valid after delivery, so a caller can model packet delay, reordering, duplication, and loss by choosing which entries to deliver and when. The model view maps this history to a set of sent packets, and the driver proof uses index membership to satisfy `SpecState::next`'s delivery guard. [Driver](src/implementation/driver.rs) · [Driver refinement proofs](src/implementation/proofs.rs) · [System transition](src/system.rs)
 
 ## Failures covered by the host model
 

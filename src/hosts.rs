@@ -36,9 +36,9 @@ impl Default for Message {
 }
 
 pub struct Packet {
-    src: HostID,
-    dst: HostID,
-    msg: Message,
+    pub(crate) src: HostID,
+    pub(crate) dst: HostID,
+    pub(crate) msg: Message,
 }
 
 impl Packet {
@@ -53,31 +53,30 @@ impl Packet {
 
 
 pub struct HostState {
-    id: HostID,
-    is_live: bool,
-    successors: Seq<HostID>,
-    predecessor: HostID,
+    pub(crate) id: HostID,
+    pub(crate) is_live: bool,
+    pub(crate) successors: Seq<HostID>,
+    pub(crate) predecessor: HostID,
     /// The destination and message of an outstanding request.
-    pending_request: Option<(HostID, Message)>,
+    pub(crate) pending_request: Option<(HostID, Message)>,
     /// The next request ID for this host, including across failure and rejoin.
-    next_request_id: nat,
+    pub(crate) next_request_id: nat,
 }
 
 impl HostState {
-
-    pub(crate) closed spec fn id(&self) -> HostID {
+    pub(crate) open spec fn id(&self) -> HostID {
         self.id
     }
 
-    pub(crate) closed spec fn is_live(&self) -> bool {
+    pub(crate) open spec fn is_live(&self) -> bool {
         self.is_live
     }
 
-    pub(crate) closed spec fn successors(&self) -> Seq<HostID> {
+    pub(crate) open spec fn successors(&self) -> Seq<HostID> {
         self.successors
     }
 
-    pub(crate) closed spec fn predecessor(&self) -> HostID {
+    pub(crate) open spec fn predecessor(&self) -> HostID {
         self.predecessor
     }
 
@@ -86,7 +85,7 @@ impl HostState {
         *self == *other
     }
 
-    spec fn valid_successors(&self, hosts: Map<HostID, HostState>) -> bool {
+    pub(crate) open spec fn valid_successors(&self, hosts: Map<HostID, HostState>) -> bool {
         let owner = self.id;
         self.successors.len() == R
             && self.successors.no_duplicates()
@@ -134,7 +133,7 @@ impl HostState {
         !self.is_live && self.has_initial_request_state() && self.has_valid_positions()
     }
 
-    spec fn join(&self, hosts_before: Map<HostID, HostState>, contact: HostID) -> Option<Self> {
+    pub(crate) open spec fn join(&self, hosts_before: Map<HostID, HostState>, contact: HostID) -> Option<Self> {
         if self.is_live {
             None
         } else {
@@ -156,7 +155,7 @@ impl HostState {
         }
     }
 
-    spec fn fail(
+    pub(crate) open spec fn fail(
         &self,
         hosts: Map<HostID, HostState>,
         prev: Self
@@ -173,7 +172,7 @@ impl HostState {
         }
     }
 
-    spec fn send_request(&self, dst: HostID, msg: Message) -> (Self, Option<Packet>) {
+    pub(crate) open spec fn send_request(&self, dst: HostID, msg: Message) -> (Self, Option<Packet>) {
         let next = Self {
             pending_request: Some((dst, msg)),
             next_request_id: self.next_request_id + 1,
@@ -182,7 +181,7 @@ impl HostState {
         (next, Some(Packet { src: self.id, dst, msg }))
     }
 
-    spec fn stabilize_from_successor_req(&self) -> Option<(Self, Option<Packet>)> {
+    pub(crate) open spec fn stabilize_from_successor_req(&self) -> Option<(Self, Option<Packet>)> {
         if self.is_live && self.pending_request.is_none() && self.successors.len() > 0 {
             Some(self.send_request(
                 self.successors[0],
@@ -193,7 +192,7 @@ impl HostState {
         }
     }
 
-    spec fn stabilize_from_successor_response(
+    pub(crate) open spec fn stabilize_from_successor_response(
         &self,
         src: HostID,
         dst: HostID,
@@ -215,7 +214,7 @@ impl HostState {
     }
 
     /// Refreshes the successor list, then queries a closer candidate or notifies the successor.
-    spec fn stabilize_from_successor_update(
+    pub(crate) open spec fn stabilize_from_successor_update(
         &self,
         src: HostID,
         dst: HostID,
@@ -250,7 +249,7 @@ impl HostState {
         }
     }
 
-    spec fn stabilize_from_predecessor_response(
+    pub(crate) open spec fn stabilize_from_predecessor_response(
         &self,
         src: HostID,
         dst: HostID,
@@ -267,7 +266,7 @@ impl HostState {
         }
     }
 
-    spec fn stabilize_from_predecessor_update(
+    pub(crate) open spec fn stabilize_from_predecessor_update(
         &self,
         src: HostID,
         dst: HostID,
@@ -288,7 +287,7 @@ impl HostState {
         }
     }
 
-    spec fn rectification_request(
+    pub(crate) open spec fn rectification_request(
         &self,
         candidate: HostID,
         dst: HostID,
@@ -303,7 +302,7 @@ impl HostState {
         }
     }
 
-    spec fn rectification_response(
+    pub(crate) open spec fn rectification_response(
         &self,
         src: HostID,
         dst: HostID,
@@ -318,7 +317,7 @@ impl HostState {
     }
 
     /// Consumes the reply from the current predecessor and adopts a strictly closer candidate.
-    spec fn rectification_update(
+    pub(crate) open spec fn rectification_update(
         &self,
         src: HostID,
         dst: HostID,
@@ -340,7 +339,7 @@ impl HostState {
     }
 
     /// Times out the outstanding query when its peer is absent or dead.
-    spec fn handle_timeout(
+    pub(crate) open spec fn handle_timeout(
         &self,
         hosts_before: Map<HostID, HostState>,
     ) -> Option<(Self, Option<Packet>)> {
@@ -375,7 +374,7 @@ impl HostState {
     /// Checks whether an enabled action takes `prev` to `self` with these packets.
     /// Joins read the pre-state map, and failures check the map after updating this host.
     /// A timeout reads the pre-state map and consumes no incoming packet.
-    pub(crate) closed spec fn step(
+    pub(crate) open spec fn step(
         &self,
         prev: &Self,
         hosts_before: Map<HostID, HostState>,
