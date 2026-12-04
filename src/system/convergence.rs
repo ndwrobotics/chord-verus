@@ -106,6 +106,8 @@ impl SpecExecution {
             ==> exists |at: nat| start <= at && #[trigger] self.starts_stabilization(id, at)
     }
 
+    /// Fairness assumption needed for convergence: every packet is eventually processed
+    /// and every live host stabilizes infinitely often.
     spec fn is_fair(self) -> bool {
         self.packets_eventually_dispatched() && self.stabilizes_infinitely_often()
     }
@@ -373,6 +375,9 @@ impl SpecExecution {
         next_start
     }
 
+    // If initially every host has at most `bound` dead hosts until the first live host
+    // on their successor list, eventually every host will have at most `bound - 1` dead hosts
+    // until the first live host on their successor list.
     proof fn stabilization_round_finishes(
         self, stable_from: nat, from: nat, bound: nat, members: Set<HostID>,
     ) -> (finished: nat)
@@ -416,6 +421,8 @@ impl SpecExecution {
         }
     }
 
+    // In any valid execution trace, Zave's invariant always holds, subject to
+    // the assumptions documented in invariant_preservation_assumptions.
     proof fn invariant_holds_at(self, t: nat)
         requires
             self.is_valid(),
@@ -437,7 +444,7 @@ impl SpecExecution {
     }
 }
 
-/// Round 1: eventually every host has a live first entry on its successor list.
+/// First step in stabilization proof: eventually every host has a live first entry on its successor list.
 proof fn eventually_live_first_successors(execution: SpecExecution, stable_from: nat)
     requires
         execution.is_valid(),
@@ -447,11 +454,16 @@ proof fn eventually_live_first_successors(execution: SpecExecution, stable_from:
     ensures
         exists |t: nat| t >= stable_from && at_most_k_until_live_succ(t, 0, execution),
 {
+    // Strategy: we prove by induction that for every 0 <= b <= R - 1, there exists
+    // a time t >= stable_from such that at time t, there are at most b dead hosts
+    // before the first live host on each successor list.
     let exists_time_t_at_most_k_until_live_succ = |n: nat| -> bool {
         n <= R - 1 ==> exists |t: nat, k: nat| t >= stable_from
             && k == R - 1 - n && #[trigger] at_most_k_until_live_succ(t, k, execution)
     };
 
+    // The base case is b = R - 1. This one follows because every successor length has
+    // length R, and by assumption/invariant every successor list has at least one live entry.
     assert(exists_time_t_at_most_k_until_live_succ(0)) by {
         execution.invariant_holds_at(stable_from);
         let state = execution.trace(stable_from);
@@ -465,6 +477,7 @@ proof fn eventually_live_first_successors(execution: SpecExecution, stable_from:
         assert(at_most_k_until_live_succ(stable_from, bound, execution));
     };
 
+    // For the inductive case:
     assert forall |k: nat| exists_time_t_at_most_k_until_live_succ(k) implies #[trigger] exists_time_t_at_most_k_until_live_succ(k + 1) by {
         broadcast use vstd::set::lemma_set_filter;
 
@@ -473,7 +486,10 @@ proof fn eventually_live_first_successors(execution: SpecExecution, stable_from:
                 && b == R - 1 - k && #[trigger] at_most_k_until_live_succ(t, b, execution);
             let state = execution.trace(from);
             let members = state.host_states.dom().filter(|id: HostID| state.is_member(id));
+
+            // Most of the work is in this lemma, the rest is boilerplate
             let finished = execution.stabilization_round_finishes(stable_from, from, bound, members);
+
             let tighter = (bound - 1) as nat;
             execution.same_membership_at(stable_from, from, finished);
             assert forall |id: HostID| #[trigger] execution.trace(finished).is_member(id) implies
@@ -486,6 +502,7 @@ proof fn eventually_live_first_successors(execution: SpecExecution, stable_from:
         }
     }
 
+    // Appeal to induction and we are done
     nat_induction((R - 1) as nat, exists_time_t_at_most_k_until_live_succ);
     let (t, bound) = choose |t: nat, b: nat| t >= stable_from && b == 0
         && #[trigger] at_most_k_until_live_succ(t, b, execution);
