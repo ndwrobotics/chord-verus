@@ -2,6 +2,7 @@
 
 mod rectification;
 mod neighbors;
+mod successor_lists;
 
 use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
@@ -272,6 +273,8 @@ impl SpecExecution {
             reply.endpoints() == (peer, member), reply.reply_id() == Some(request_id),
         ensures
             start <= reply_at < finish, self.trace(reply_at).is_member(peer),
+            reply.stabilization_reply() matches Some((_, snapshot))
+                ==> snapshot == self.trace(reply_at).host_states.index(peer).successors(),
             reply.message() matches Message::StabilizeFromSuccessorReply { prdc, .. }
                 ==> self.trace(reply_at).host_states.index(peer).predecessor() == prdc,
     {
@@ -619,6 +622,8 @@ requires
     execution.live_rectify_installations_from(from),
 ensures
     from <= finished,
+    execution.neighbors_fixed_from(finished),
+    at_most_k_until_live_succ(finished, 0, execution),
     forall |t: nat, member: HostID| finished <= t && #[trigger] execution.trace(t).is_member(member)
         ==> execution.trace(t).has_correct_neighbors(member),
 {
@@ -637,17 +642,32 @@ ensures
     finished
 }
 
-// /// Convergence goal for a valid, fair execution whose membership stabilizes.
-// proof fn protocol_convergence(execution: SpecExecution, stable_from: nat)
-//     requires
-//         execution.is_valid(),
-//         execution.is_fair(),
-//         execution.membership_stable_from(stable_from),
-//         execution.invariant_preservation_assumptions(),
-//     ensures execution.eventually_ideal(),
-// {
-//     eventually_live_first_successors(execution, stable_from);
-//     execution.eventually_rectify_installs_live_predecessors(stable_from);
-// }
+/// A valid, fair execution with stable membership eventually stays ideal.
+proof fn protocol_convergence(execution: SpecExecution, stable_from: nat)
+    requires
+        execution.is_valid(),
+        execution.is_fair(),
+        execution.membership_stable_from(stable_from),
+        execution.invariant_preservation_assumptions(),
+    ensures execution.eventually_ideal(),
+{
+    eventually_live_first_successors(execution, stable_from);
+    let live_heads = choose |t: nat| stable_from <= t && at_most_k_until_live_succ(t, 0, execution);
+    let live_predecessors = execution.eventually_rectify_installs_live_predecessors(stable_from);
+    let from = if live_heads < live_predecessors { live_predecessors } else { live_heads };
+
+    execution.same_membership_at(stable_from, live_heads, from);
+    assert forall |member: HostID| #[trigger] execution.trace(from).is_member(member) implies
+        (exists |i: int| #[trigger] execution.trace(from).is_best_succ(member, i) && i <= 0) by {
+        execution.live_first_is_best(live_heads, member);
+        execution.best_successor_index_at_most(stable_from, live_heads, from, member, 0);
+    };
+    assert(at_most_k_until_live_succ(from, 0, execution));
+    assert(execution.live_rectify_installations_from(from));
+    let fixed_from = eventually_correct_neighbors(execution, stable_from, from);
+    assert(execution.membership_stable_from(fixed_from));
+    let finished = execution.eventually_correct_successor_lists(fixed_from);
+    assert(execution.ideal_from(finished));
+}
 
 }

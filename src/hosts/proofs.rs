@@ -144,6 +144,7 @@ impl HostState {
             action.received_packet().is_some(),
             action.received_packet().unwrap().endpoints() == (sent.endpoints().1, sent.endpoints().0),
             action.received_packet().unwrap().query_id() == sent.reply_id(),
+            sent.stabilization_reply() matches Some((_, snapshot)) ==> snapshot == prev.successors(),
             sent.message() matches Message::StabilizeFromSuccessorReply { prdc, .. }
                 ==> prdc == prev.predecessor(),
     {
@@ -169,6 +170,9 @@ impl HostState {
                     && action.received_packet().unwrap().endpoints() == (peer, self.id())
                     && action.received_packet().unwrap().reply_id() == Some(request_id)
                     && self.successors().len() > 0 && self.successors()[0] == peer
+                    && (action.received_packet().unwrap().stabilization_reply() matches Some((_, snapshot))
+                        && snapshot.len() == R
+                        && self.successors() == seq![peer] + snapshot.take((R - 1) as int))
             },
     {
         broadcast use vstd::seq::group_seq_axioms;

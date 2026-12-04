@@ -12,7 +12,7 @@ impl SpecState {
                 && self.host_states.index(successor).predecessor() == member)
     }
 
-    proof fn descendant_after_first(self, member: HostID, successor: HostID, remaining: nat)
+    pub(super) proof fn descendant_after_first(self, member: HostID, successor: HostID, remaining: nat)
         requires self.best_succ(member) == Some(successor),
         ensures self.best_descendant(member, remaining + 1) == self.best_descendant(successor, remaining),
     {

@@ -313,8 +313,9 @@ impl SpecExecution {
         }
     }
 
-    proof fn request_completion_action(self, member: HostID, at: nat, pending: spec_fn(HostState) -> bool)
-        -> (effect: (HostAction, Option<Packet>))
+    pub(super) proof fn request_completion_action(
+        self, member: HostID, at: nat, pending: spec_fn(HostState) -> bool,
+    ) -> (effect: (HostAction, Option<Packet>))
         requires
             self.is_valid(), self.trace(at).is_member(member),
             pending(self.trace(at).host_states.index(member)),
