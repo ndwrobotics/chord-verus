@@ -27,6 +27,14 @@ impl SpecState {
     {
     }
 
+    pub(super) proof fn live_host_pointer_guards(self, member: HostID)
+        requires self.live_hosts_well_formed(), self.is_member(member),
+        ensures
+            self.host_states.index(member).id() == member,
+            self.host_states.index(member).pending_stabilization_is_closer(),
+    {
+    }
+
     pub(super) proof fn best_successor_index_does_not_increase(
         self, prev: Self, member: HostID, index: int,
     ) -> (new_index: int)

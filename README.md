@@ -33,6 +33,9 @@ A Verus model of Chord ring maintenance, written in Rust.
 - Verus checks that each rectify trigger is handled at most once and that,
   after membership stabilizes, eventually every predecessor installed by
   rectification is live. [Rectification proof](src/system/convergence/rectification.rs)
+- Verus checks that first successors and predecessors eventually become correct
+  and stay correct under the convergence assumptions. The remaining phase is
+  convergence of successor-list tails. [Convergence proof](src/system/convergence.rs)
 - [`src/implementation/`](src/implementation/) is a scaffold for the executable
   protocol and its refinement proofs.
 

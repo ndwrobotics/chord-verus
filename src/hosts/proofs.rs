@@ -11,7 +11,9 @@ impl HostState {
         requires self.step_with_action(prev, hosts, HostAction::StartStabilize, sent),
         ensures
             prev.pending_successor_request().is_none(),
+            prev.pending_predecessor_request().is_none(),
             prev.pending_rectify_candidate().is_none(),
+            prev.pending_rectify_request().is_none(),
             self.pending_successor_request() == Some((prev.successors()[0], prev.request_counter())),
     {
     }
@@ -24,13 +26,13 @@ impl HostState {
     {
     }
 
-    pub(crate) proof fn sent_successor_request_uses_allocated_id(
+    pub(crate) proof fn sent_query_uses_allocated_id(
         &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Packet,
     )
-        requires self.step_with_action(prev, hosts, action, Some(sent)), sent.successor_request().is_some(),
+        requires self.step_with_action(prev, hosts, action, Some(sent)), sent.query_id().is_some(),
         ensures
-            sent.successor_request().unwrap().0 == self.id(),
-            sent.successor_request().unwrap().2 < self.request_counter(),
+            sent.endpoints().0 == self.id(),
+            sent.query_id().unwrap() < self.request_counter(),
     {
     }
 
@@ -55,6 +57,36 @@ impl HostState {
         broadcast use vstd::set::group_set_lemmas;
     }
 
+    pub(crate) proof fn newly_recorded_rectify_trigger(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+        trigger: (HostID, nat),
+    )
+        requires
+            self.step_with_action(prev, hosts, action, sent),
+            !prev.handled_rectify_trigger(trigger), self.handled_rectify_trigger(trigger),
+        ensures action matches HostAction::HandlePacket { packet } && packet.rectify_trigger() == Some(trigger),
+    {
+        broadcast use vstd::set::group_set_lemmas;
+    }
+
+    pub(crate) proof fn discarded_rectify_trigger_was_recorded(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, packet: Packet, sent: Option<Packet>,
+    )
+        requires self.step_with_action(prev, hosts, HostAction::DiscardDuplicateRectifyTrigger { packet }, sent),
+        ensures
+            packet.endpoints().1 == self.id(), packet.rectify_trigger().is_some(),
+            prev.handled_rectify_trigger(packet.rectify_trigger().unwrap()),
+    {
+    }
+
+    pub(crate) proof fn stale_reply_is_not_rectify_trigger(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, packet: Packet, sent: Option<Packet>,
+    )
+        requires self.step_with_action(prev, hosts, HostAction::DiscardStaleReply { packet }, sent),
+        ensures packet.rectify_trigger().is_none(),
+    {
+    }
+
     pub(crate) proof fn handled_rectify_trigger_effect(
         &self, prev: &Self, hosts: Map<HostID, HostState>, packet: Packet, sent: Option<Packet>,
     )
@@ -65,6 +97,9 @@ impl HostState {
             packet.endpoints().1 == self.id(),
             !prev.handled_rectify_trigger(packet.rectify_trigger().unwrap()),
             self.handled_rectify_trigger(packet.rectify_trigger().unwrap()),
+            self.pending_rectify_request() == Some((
+                prev.predecessor(), prev.request_counter(), packet.endpoints().0,
+            )),
     {
         broadcast use vstd::set::group_set_lemmas;
     }
@@ -99,15 +134,18 @@ impl HostState {
     {
     }
 
-    pub(crate) proof fn sent_successor_reply_answers_request(
+    pub(crate) proof fn sent_query_reply_answers_request(
         &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Packet,
     )
-        requires self.step_with_action(prev, hosts, action, Some(sent)), sent.successor_reply_to().is_some(),
+        requires self.step_with_action(prev, hosts, action, Some(sent)), sent.reply_id().is_some(),
         ensures
             prev.is_live(),
-            sent.successor_reply_to().unwrap().1 == self.id(),
+            sent.endpoints().0 == self.id(),
             action.received_packet().is_some(),
-            action.received_packet().unwrap().successor_request() == sent.successor_reply_to(),
+            action.received_packet().unwrap().endpoints() == (sent.endpoints().1, sent.endpoints().0),
+            action.received_packet().unwrap().query_id() == sent.reply_id(),
+            sent.message() matches Message::StabilizeFromSuccessorReply { prdc, .. }
+                ==> prdc == prev.predecessor(),
     {
     }
 
@@ -127,12 +165,92 @@ impl HostState {
                     && self.successors() == prev.successors().skip(1).push(prev.successors().last().clockwise_next())
             } else {
                 action is HandlePacket && action.received_packet().is_some()
-                    && action.received_packet().unwrap().successor_reply_to() == Some((self.id(), peer, request_id))
+                    && action.received_packet().unwrap().message() is StabilizeFromSuccessorReply
+                    && action.received_packet().unwrap().endpoints() == (peer, self.id())
+                    && action.received_packet().unwrap().reply_id() == Some(request_id)
                     && self.successors().len() > 0 && self.successors()[0] == peer
             },
     {
         broadcast use vstd::seq::group_seq_axioms;
         assert(seq![peer][0] == peer);
+    }
+
+    pub(crate) proof fn successor_reply_continues_stabilization(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, packet: Packet, sent: Option<Packet>,
+    )
+        requires
+            self.step_with_action(prev, hosts, HostAction::HandlePacket { packet }, sent),
+            packet.message() is StabilizeFromSuccessorReply,
+        ensures
+            packet.message() matches Message::StabilizeFromSuccessorReply { prdc, .. } ==> {
+                let peer = packet.endpoints().0;
+                if between(self.id(), prdc, peer) {
+                    self.pending_predecessor_request() == Some(prdc)
+                } else {
+                    sent.is_some() && sent.unwrap().rectify_trigger().is_some()
+                        && sent.unwrap().endpoints() == (self.id(), peer)
+                }
+            },
+    {
+    }
+
+    pub(crate) proof fn completed_predecessor_request_effect(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+        peer: HostID,
+    )
+        requires
+            self.step_with_action(prev, hosts, action, sent),
+            prev.is_live(), self.is_live(),
+            prev.pending_predecessor_request() == Some(peer), self.pending_predecessor_request() != Some(peer),
+        ensures
+            if action is Timeout {
+                !(hosts.contains_key(peer) && hosts.index(peer).is_live())
+                    && sent.is_some() && sent.unwrap().rectify_trigger().is_some()
+                    && sent.unwrap().endpoints() == (self.id(), prev.successors()[0])
+            } else {
+                self.successors()[0] == peer
+            },
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        assert(seq![peer][0] == peer);
+    }
+
+    pub(crate) proof fn completed_rectify_request_effect(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+        request: (HostID, nat, HostID),
+    )
+        requires
+            self.step_with_action(prev, hosts, action, sent),
+            prev.is_live(), self.is_live(),
+            prev.pending_rectify_request() == Some(request), self.pending_rectify_request() != Some(request),
+        ensures
+            prev.predecessor() == request.0,
+            if action is Timeout {
+                self.predecessor() == request.2
+            } else {
+                action is HandlePacket && action.received_packet().is_some()
+                    && action.received_packet().unwrap().message() is RectifyResponse
+                    && action.received_packet().unwrap().endpoints() == (prev.predecessor(), self.id())
+                    && action.received_packet().unwrap().reply_id() == Some(request.1)
+                    && (between(prev.predecessor(), request.2, self.id()) ==> self.predecessor() == request.2)
+            },
+    {
+    }
+
+    pub(crate) proof fn live_step_predecessor_effect(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+    )
+        requires
+            self.step_with_action(prev, hosts, action, sent), prev.is_live(), self.is_live(),
+            self.predecessor() != prev.predecessor(),
+        ensures
+            prev.rectify_installation(action) == Some(self.predecessor()),
+            if action is Timeout {
+                !(hosts.contains_key(prev.predecessor()) && hosts.index(prev.predecessor()).is_live())
+            } else {
+                between(prev.predecessor(), self.predecessor(), self.id())
+            },
+    {
     }
 
     pub(crate) proof fn valid_id_and_successors(&self)
@@ -160,6 +278,13 @@ impl HostState {
         requires self.has_initial_request_state(),
         ensures self.pending_rectify_candidate().is_none(),
     {
+    }
+
+    pub(crate) proof fn initial_request_state_has_no_recorded_trigger(&self, trigger: (HostID, nat))
+        requires self.has_initial_request_state() || self.init(),
+        ensures !self.handled_rectify_trigger(trigger),
+    {
+        broadcast use vstd::set::group_set_lemmas;
     }
 
     pub(crate) proof fn step_keeps_closer_pending_stabilization(
@@ -201,6 +326,27 @@ impl HostState {
                 )
             ),
     {
+    }
+
+    pub(crate) proof fn live_first_successor_moves_closer(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+    )
+        requires
+            self.step_with_action(prev, hosts, action, sent), prev.is_live(), self.is_live(),
+            prev.pending_stabilization_is_closer(),
+            prev.successors().len() > 0,
+            hosts.contains_key(prev.successors()[0]), hosts.index(prev.successors()[0]).is_live(),
+            self.successors()[0] != prev.successors()[0],
+        ensures between(prev.id(), self.successors()[0], prev.successors()[0]),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let received = action.received_packet();
+        self.action_projects_to_step(prev, hosts, action, sent);
+        self.live_step_successor_effect(prev, hosts, received, sent);
+        let (peer, snapshot) = received.unwrap().stabilization_reply().unwrap();
+        assert(self.successors() == seq![peer] + snapshot.take((R - 1) as int));
+        assert(seq![peer][0] == peer);
     }
 }
 

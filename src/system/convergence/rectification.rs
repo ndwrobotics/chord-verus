@@ -24,12 +24,146 @@
 //! timeout on the current predecessor query.
 
 use super::{SpecExecution, SystemAction};
-use crate::{hosts::HostAction, ring::HostID};
+use crate::{hosts::{HostAction, Packet}, ring::HostID};
 use vstd::prelude::*;
 
 verus! {
 
 impl SpecExecution {
+    proof fn recorded_trigger_was_handled(self, id: HostID, trigger: (HostID, nat), at: nat)
+        -> (handled: nat)
+        requires
+            self.is_valid(), self.trace(at).host_states.contains_key(id),
+            self.trace(at).host_states.index(id).handled_rectify_trigger(trigger),
+        ensures
+            handled < at,
+            (self.actions)(handled) matches SystemAction::Host {
+                id: acting, action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
+            } && acting == id && packet.rectify_trigger() == Some(trigger)
+                && origin < handled && (self.actions)(origin).sent_packet() == Some(packet),
+        decreases at,
+    {
+        broadcast use vstd::map::group_map_lemmas;
+
+        let after = self.trace(at);
+        let host = after.host_states.index(id);
+        if at == 0 {
+            assert(host.has_initial_request_state());
+            host.initial_request_state_has_no_recorded_trigger(trigger);
+            assert(false);
+            return 0;
+        }
+        let prev = (at - 1) as nat;
+        let before = self.trace(prev);
+        assert(self.valid_step_at(prev));
+        if !before.host_states.contains_key(id) {
+            assert(after.registers_host(before, id));
+            assert(host.init());
+            host.initial_request_state_has_no_recorded_trigger(trigger);
+            assert(false);
+            return 0;
+        }
+        let old = before.host_states.index(id);
+        if old.handled_rectify_trigger(trigger) {
+            self.recorded_trigger_was_handled(id, trigger, prev)
+        } else {
+            let (acting, action, sent) = match (self.actions)(prev) {
+                SystemAction::Host { id, action, sent, .. } => (id, action, sent),
+                _ => {
+                    assert(false);
+                    return 0;
+                },
+            };
+            assert(acting == id);
+            host.newly_recorded_rectify_trigger(&old, before.host_states, action, sent, trigger);
+            prev
+        }
+    }
+
+    proof fn rectify_trigger_sent_once(self, first: nat, second: nat, trigger: (HostID, nat))
+        requires
+            self.is_valid(),
+            (self.actions)(first).sent_packet() matches Some(a) && a.rectify_trigger() == Some(trigger),
+            (self.actions)(second).sent_packet() matches Some(b) && b.rectify_trigger() == Some(trigger),
+        ensures first == second,
+    {
+        if first != second {
+            let earlier = if first < second { first } else { second };
+            let later = if first < second { second } else { first };
+            self.rectify_send_uses_counter(earlier, trigger);
+            self.rectify_send_uses_counter(later, trigger);
+            self.request_counter_does_not_decrease(trigger.0, earlier + 1, later);
+        }
+    }
+
+    proof fn rectify_send_uses_counter(self, at: nat, trigger: (HostID, nat))
+        requires
+            self.is_valid(),
+            (self.actions)(at).sent_packet() matches Some(packet) && packet.rectify_trigger() == Some(trigger),
+        ensures
+            self.trace(at + 1).host_states.contains_key(trigger.0),
+            self.trace(at + 1).host_states.index(trigger.0).request_counter() == trigger.1 + 1,
+            self.trace(at).host_states.index(trigger.0).request_counter() == trigger.1,
+    {
+        assert(self.valid_step_at(at));
+        if let SystemAction::Host { id, action, sent: Some(packet), .. } = (self.actions)(at) {
+            let before = self.trace(at).host_states;
+            self.trace(at + 1).host_states.index(id).sent_rectify_trigger_uses_allocated_id(
+                &before.index(id), before, action, packet,
+            );
+        }
+    }
+
+    pub(super) proof fn fair_rectify_send_is_handled(self, sent_at: nat, packet: Packet) -> (handled: nat)
+        requires
+            self.is_valid(), self.packets_eventually_dispatched(),
+            (self.actions)(sent_at).sent_packet() == Some(packet), packet.rectify_trigger().is_some(),
+            self.remains_live_from(packet.endpoints().0, sent_at + 1),
+            self.remains_live_from(packet.endpoints().1, sent_at + 1),
+        ensures
+            sent_at < handled,
+            (self.actions)(handled) matches SystemAction::Host {
+                id, action: HostAction::HandlePacket { packet: received }, received_from: Some(origin), ..
+            } && origin == sent_at && received == packet && id == packet.endpoints().1,
+    {
+        let at = choose |at: nat| sent_at < at && #[trigger] self.dispatches_send(at, sent_at);
+        assert(self.valid_step_at(at));
+        let (id, action, sent) = match (self.actions)(at) {
+            SystemAction::Host { id, action, sent, .. } => (id, action, sent),
+            _ => {
+                assert(false);
+                return 0;
+            },
+        };
+        let before = self.trace(at).host_states;
+        let old = before.index(id);
+        let new = self.trace(at + 1).host_states.index(id);
+        match action {
+            HostAction::HandlePacket { packet: received } => {
+                assert(received == packet);
+                new.handled_rectify_trigger_effect(&old, before, received, sent);
+                at
+            },
+            HostAction::DiscardDuplicateRectifyTrigger { packet: received } => {
+                assert(received == packet);
+                new.discarded_rectify_trigger_was_recorded(&old, before, received, sent);
+                let trigger = packet.rectify_trigger().unwrap();
+                let handled = self.recorded_trigger_was_handled(id, trigger, at);
+                if let SystemAction::Host { received_from: Some(origin), .. } = (self.actions)(handled) {
+                    self.rectify_trigger_sent_once(origin, sent_at, trigger);
+                }
+                handled
+            },
+            _ => {
+                assert(action is DiscardStaleReply);
+                assert(action.received_packet() == Some(packet));
+                new.stale_reply_is_not_rectify_trigger(&old, before, packet, sent);
+                assert(false);
+                0
+            },
+        }
+    }
+
     /// The receiving host, candidate, and send edge of a handled notification.
     spec fn rectify_handling_at(self, at: nat) -> Option<(HostID, HostID, nat)> {
         match (self.actions)(at) {
@@ -47,7 +181,7 @@ impl SpecExecution {
         self.rectify_handling_at(at) matches Some((_, _, origin)) && origin == sent_at
     }
 
-    pub(super) closed spec fn rectify_installation_at(self, at: nat) -> Option<HostID> {
+    pub(super) open spec fn rectify_installation_at(self, at: nat) -> Option<HostID> {
         match (self.actions)(at) {
             SystemAction::Host { id, action, .. } =>
                 self.trace(at).host_states.index(id).rectify_installation(action),
@@ -262,11 +396,15 @@ impl SpecExecution {
             self.same_membership_at(stable_from, stable_from, at);
             let (handled_at, sent_at) = self.pending_rectify_candidate_origin(id, at, candidate);
             assert(self.handles_rectify_send(handled_at, sent_at));
-            assert(self.handles_rectify_send(handled_at, sent_at));
+            assert(self.rectify_handling_at(handled_at) == Some((id, candidate, sent_at)));
             if sent_at < stable_from {
+                assert(self.trace(at).is_member(id));
+                assert(self.trace(stable_from).is_member(id));
+                assert(exists |start: nat| handled_at < start < from && #[trigger] self.starts_stabilization(id, start));
                 let start = choose |start: nat| handled_at < start < from
                     && #[trigger] self.starts_stabilization(id, start);
                 self.stabilization_starts_request(id, start);
+                assert(self.trace(start).host_states.index(id).pending_rectify_candidate() == Some(candidate));
                 assert(false);
             }
             self.rectify_handling_records_trigger(handled_at, sent_at);

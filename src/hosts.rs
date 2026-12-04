@@ -54,24 +54,29 @@ impl Packet {
         }
     }
 
-    pub(crate) closed spec fn successor_request(self) -> Option<(HostID, HostID, nat)> {
-        match self.msg {
-            Message::StabilizeFromSuccessorReq { request_id } => Some((self.src, self.dst, request_id)),
-            _ => None,
-        }
-    }
-
-    pub(crate) closed spec fn successor_reply_to(self) -> Option<(HostID, HostID, nat)> {
-        match self.msg {
-            Message::StabilizeFromSuccessorReply { request_id, .. } =>
-                Some((self.dst, self.src, request_id)),
-            _ => None,
-        }
-    }
-
     pub(crate) closed spec fn rectify_trigger(self) -> Option<(HostID, nat)> {
         match self.msg {
             Message::RectifyTrigger { trigger_id } => Some((self.src, trigger_id)),
+            _ => None,
+        }
+    }
+
+    pub(crate) closed spec fn message(self) -> Message { self.msg }
+
+    pub(crate) closed spec fn query_id(self) -> Option<nat> {
+        match self.msg {
+            Message::StabilizeFromSuccessorReq { request_id }
+            | Message::StabilizeFromPredecessorReq { request_id }
+            | Message::RectifyRequest { request_id, .. } => Some(request_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) closed spec fn reply_id(self) -> Option<nat> {
+        match self.msg {
+            Message::StabilizeFromSuccessorReply { request_id, .. }
+            | Message::StabilizeFromPredecessorReply { request_id, .. }
+            | Message::RectifyResponse { request_id, .. } => Some(request_id),
             _ => None,
         }
     }
@@ -146,8 +151,22 @@ impl HostState {
     }
 
     pub(crate) closed spec fn pending_rectify_candidate(&self) -> Option<HostID> {
+        match self.pending_rectify_request() {
+            Some((_, _, candidate)) => Some(candidate),
+            None => None,
+        }
+    }
+
+    pub(crate) closed spec fn pending_rectify_request(&self) -> Option<(HostID, nat, HostID)> {
         match self.pending_request {
-            Some((_, Message::RectifyRequest { candidate, .. })) => Some(candidate),
+            Some((peer, Message::RectifyRequest { request_id, candidate })) => Some((peer, request_id, candidate)),
+            _ => None,
+        }
+    }
+
+    pub(crate) closed spec fn pending_predecessor_request(&self) -> Option<HostID> {
+        match self.pending_request {
+            Some((peer, Message::StabilizeFromPredecessorReq { .. })) => Some(peer),
             _ => None,
         }
     }
