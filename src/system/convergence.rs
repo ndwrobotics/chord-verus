@@ -1,5 +1,7 @@
 //! Ideal ring states and the eventual convergence claim.
 
+mod rectification;
+
 use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
     hosts::{HostAction, HostState, R},
@@ -71,7 +73,7 @@ impl SpecExecution {
     spec fn dispatches_send(self, dispatch_at: nat, sent_at: nat) -> bool {
         match (self.actions)(dispatch_at) {
             SystemAction::Host { action, received_from: Some(origin), .. } =>
-                origin == sent_at && (action is HandlePacket || action is DiscardStaleReply),
+                origin == sent_at && (action is HandlePacket || action.is_discard()),
             _ => false,
         }
     }
@@ -84,7 +86,7 @@ impl SpecExecution {
     }
 
     /// Every send whose endpoints stay live from the post-send state onward
-    /// is eventually handled or discarded as stale.
+    /// is eventually handled or discarded as stale or duplicate.
     spec fn packets_eventually_dispatched(self) -> bool {
         forall |sent_at: nat| {
             match #[trigger] (self.actions)(sent_at).sent_packet() {
@@ -298,6 +300,7 @@ impl SpecExecution {
         requires self.is_valid(), self.starts_stabilization(id, at),
         ensures
             self.trace(at).host_states.index(id).pending_successor_request().is_none(),
+            self.trace(at).host_states.index(id).pending_rectify_candidate().is_none(),
             self.trace(at + 1).host_states.index(id).pending_successor_request() == Some((
                 self.trace(at).host_states.index(id).successors()[0],
                 self.trace(at).host_states.index(id).request_counter(),
@@ -519,6 +522,7 @@ proof fn eventually_live_first_successors(execution: SpecExecution, stable_from:
 //     ensures execution.eventually_ideal(),
 // {
 //     eventually_live_first_successors(execution, stable_from);
+//     execution.eventually_rectify_installs_live_predecessors(stable_from);
 // }
 
 }

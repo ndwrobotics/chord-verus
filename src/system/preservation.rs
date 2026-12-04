@@ -141,8 +141,8 @@ impl SpecState {
             },
             SystemAction::Host { id, action, sent, .. } => (id, action, sent),
         };
-        if action is DiscardStaleReply {
-            self.stale_reply_discard_stutters(prev, id, action, sent);
+        if action.is_discard() {
+            self.packet_discard_stutters(prev, id, action, sent);
             return;
         }
         if prev.is_member(id) && !self.is_member(id) {

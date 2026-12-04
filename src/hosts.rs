@@ -17,7 +17,7 @@ pub enum Message {
     StabilizeFromSuccessorReply { request_id: nat, succ_list: Seq<HostID>, prdc: HostID },
     StabilizeFromPredecessorReq { request_id: nat },
     StabilizeFromPredecessorReply { request_id: nat, succ_list: Seq<HostID> },
-    RectifyTrigger,
+    RectifyTrigger { trigger_id: nat },
     RectifyRequest { request_id: nat, candidate: HostID },
     RectifyResponse { request_id: nat, candidate: HostID },
 }
@@ -68,6 +68,13 @@ impl Packet {
             _ => None,
         }
     }
+
+    pub(crate) closed spec fn rectify_trigger(self) -> Option<(HostID, nat)> {
+        match self.msg {
+            Message::RectifyTrigger { trigger_id } => Some((self.src, trigger_id)),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) ghost enum HostAction {
@@ -77,14 +84,20 @@ pub(crate) ghost enum HostAction {
     Timeout,
     HandlePacket { packet: Packet },
     DiscardStaleReply { packet: Packet },
+    DiscardDuplicateRectifyTrigger { packet: Packet },
 }
 
 impl HostAction {
-    pub(crate) closed spec fn received_packet(self) -> Option<Packet> {
+    pub(crate) open spec fn received_packet(self) -> Option<Packet> {
         match self {
-            Self::HandlePacket { packet } | Self::DiscardStaleReply { packet } => Some(packet),
+            Self::HandlePacket { packet } | Self::DiscardStaleReply { packet }
+                | Self::DiscardDuplicateRectifyTrigger { packet } => Some(packet),
             _ => None,
         }
+    }
+
+    pub(crate) open spec fn is_discard(self) -> bool {
+        self is DiscardStaleReply || self is DiscardDuplicateRectifyTrigger
     }
 }
 
@@ -96,8 +109,11 @@ pub struct HostState {
     predecessor: HostID,
     /// The destination and message of an outstanding request.
     pending_request: Option<(HostID, Message)>,
-    /// The next request ID for this host, including across failure and rejoin.
+    /// The next ID for a request or rectify trigger, including across failure and rejoin.
     next_request_id: nat,
+    /// Sender and trigger ID for every notification that started rectification here.
+    /// Keeping the full history across failure and rejoin allows out-of-order delivery.
+    handled_rectify_triggers: Set<(HostID, nat)>,
 }
 
 impl HostState {
@@ -126,6 +142,30 @@ impl HostState {
         match self.pending_request {
             Some((peer, Message::StabilizeFromSuccessorReq { request_id })) => Some((peer, request_id)),
             _ => None,
+        }
+    }
+
+    pub(crate) closed spec fn pending_rectify_candidate(&self) -> Option<HostID> {
+        match self.pending_request {
+            Some((_, Message::RectifyRequest { candidate, .. })) => Some(candidate),
+            _ => None,
+        }
+    }
+
+    pub(crate) closed spec fn handled_rectify_trigger(&self, trigger: (HostID, nat)) -> bool {
+        self.handled_rectify_triggers.contains(trigger)
+    }
+
+    /// The candidate installed by a valid host action, if it performs a rectify assignment.
+    pub(crate) closed spec fn rectify_installation(&self, action: HostAction) -> Option<HostID> {
+        match self.pending_rectify_candidate() {
+            Some(candidate) => match action {
+                HostAction::Timeout => Some(candidate),
+                HostAction::HandlePacket { packet } if packet.msg is RectifyResponse
+                    && between(self.predecessor, candidate, self.id) => Some(candidate),
+                _ => None,
+            },
+            None => None,
         }
     }
 
@@ -160,6 +200,7 @@ impl HostState {
 
     pub(crate) closed spec fn has_initial_request_state(&self) -> bool {
         self.pending_request.is_none() && self.next_request_id == 0
+            && self.handled_rectify_triggers.is_empty()
     }
 
     pub(crate) closed spec fn pending_stabilization_is_closer(&self) -> bool {
@@ -230,6 +271,13 @@ impl HostState {
         (next, Some(Packet { src: self.id, dst, msg }))
     }
 
+    /// Number the notification from the same sequence as requests, without opening a pending request.
+    spec fn send_rectify_trigger(&self, dst: HostID) -> (Self, Option<Packet>) {
+        let msg = Message::RectifyTrigger { trigger_id: self.next_request_id };
+        let next = Self { next_request_id: self.next_request_id + 1, ..*self };
+        (next, Some(Packet { src: self.id, dst, msg }))
+    }
+
     spec fn stabilize_from_successor_req(&self) -> Option<(Self, Option<Packet>)> {
         if self.is_live && self.pending_request.is_none() && self.successors.len() > 0 {
             Some(self.send_request(
@@ -287,11 +335,7 @@ impl HostState {
                     Message::StabilizeFromPredecessorReq { request_id: next.next_request_id },
                 ))
             } else {
-                Some((next, Some(Packet {
-                    src: self.id,
-                    dst: src,
-                    msg: Message::RectifyTrigger,
-                })))
+                Some(next.send_rectify_trigger(src))
             }
         } else {
             None
@@ -330,19 +374,28 @@ impl HostState {
                 pending_request: None,
                 ..*self
             };
-            Some((next, Some(Packet { src: self.id, dst: src, msg: Message::RectifyTrigger })))
+            Some(next.send_rectify_trigger(src))
         } else {
             None
         }
     }
 
+    /// Record the trigger in the same step that starts the query to the current predecessor.
     spec fn rectification_request(
         &self,
         candidate: HostID,
         dst: HostID,
+        trigger_id: nat,
     ) -> Option<(Self, Option<Packet>)> {
-        if self.is_live && dst == self.id && self.pending_request.is_none() {
-            Some(self.send_request(
+        let trigger = (candidate, trigger_id);
+        if self.is_live && dst == self.id && self.pending_request.is_none()
+            && !self.handled_rectify_trigger(trigger)
+        {
+            let next = Self {
+                handled_rectify_triggers: self.handled_rectify_triggers.insert(trigger),
+                ..*self
+            };
+            Some(next.send_request(
                 self.predecessor,
                 Message::RectifyRequest { request_id: self.next_request_id, candidate },
             ))
@@ -404,11 +457,7 @@ impl HostState {
                         next.stabilize_from_successor_req()
                     },
                     Message::StabilizeFromPredecessorReq { .. } if self.successors.len() > 0 => {
-                        Some((idle, Some(Packet {
-                            src: self.id,
-                            dst: self.successors[0],
-                            msg: Message::RectifyTrigger,
-                        })))
+                        Some(idle.send_rectify_trigger(self.successors[0]))
                     },
                     Message::RectifyRequest { candidate, .. } if peer == self.predecessor => {
                         Some((Self { predecessor: candidate, ..idle }, None))
@@ -421,7 +470,7 @@ impl HostState {
     }
 
     /// Checks whether a protocol step with these packets can explain the host transition.
-    /// Discarding a stale reply projects to stuttering at the system level.
+    /// Discarding a packet projects to stuttering at the system level.
     pub(crate) closed spec fn step(
         &self,
         prev: &Self,
@@ -430,7 +479,7 @@ impl HostState {
         sent: Option<Packet>,
     ) -> bool {
         exists |action: HostAction| {
-            !(action is DiscardStaleReply)
+            !action.is_discard()
                 && action.received_packet() == received
                 && #[trigger] self.step_with_action(prev, hosts_before, action, sent)
         }
@@ -470,8 +519,8 @@ impl HostState {
                     prev.stabilize_from_predecessor_update(src, dst, request_id, succ_list)
                         == Some((*self, sent))
                 },
-                Message::RectifyTrigger => {
-                    prev.rectification_request(src, dst) == Some((*self, sent))
+                Message::RectifyTrigger { trigger_id } => {
+                    prev.rectification_request(src, dst, trigger_id) == Some((*self, sent))
                 },
                 Message::RectifyRequest { request_id, candidate } => {
                     self.eq(prev) && sent.is_some()
@@ -485,6 +534,11 @@ impl HostState {
             },
             HostAction::DiscardStaleReply { packet } => {
                 self.eq(prev) && sent.is_none() && prev.is_stale_reply(packet)
+            },
+            HostAction::DiscardDuplicateRectifyTrigger { packet } => {
+                self.eq(prev) && sent.is_none() && prev.is_live && packet.dst == prev.id
+                    && (packet.rectify_trigger() matches Some(trigger)
+                        && prev.handled_rectify_trigger(trigger))
             },
         }
     }
@@ -508,7 +562,7 @@ impl HostState {
     )
         requires self.step_with_action(prev, hosts_before, action, sent),
         ensures
-            if action is DiscardStaleReply {
+            if action.is_discard() {
                 self.eq(prev) && sent.is_none()
             } else {
                 self.step(prev, hosts_before, action.received_packet(), sent)

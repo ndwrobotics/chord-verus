@@ -28,8 +28,11 @@ A Verus model of Chord ring maintenance, written in Rust.
 - Verus checks initialization from `SpecState::init` and preservation for
   non-join steps when list-changing stabilization replies carry the current
   successor list of a live peer. Join, unrestricted stabilization replies,
-  and convergence remain open. [Preservation proof](src/system/preservation.rs) ·
+  and full convergence remain open. [Preservation proof](src/system/preservation.rs) ·
   [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
+- Verus checks that each rectify trigger is handled at most once and that,
+  after membership stabilizes, eventually every predecessor installed by
+  rectification is live. [Rectification proof](src/system/convergence/rectification.rs)
 - [`src/implementation/`](src/implementation/) is a scaffold for the executable
   protocol and its refinement proofs.
 
