@@ -21,6 +21,60 @@ impl SpecState {
         forall |id: HostID| #[trigger] self.is_member(id) ==> self.live_host_well_formed(id)
     }
 
+    pub(super) proof fn well_formed_hosts_have_fixed_successor_lengths(self)
+        requires self.live_hosts_well_formed(),
+        ensures self.fixed_successor_lengths(),
+    {
+    }
+
+    pub(super) proof fn best_successor_index_does_not_increase(
+        self, prev: Self, member: HostID, index: int,
+    ) -> (new_index: int)
+        requires
+            self.next_non_join_with_current_replies(prev),
+            prev.live_hosts_well_formed(),
+            forall |id: HostID| #[trigger] self.is_member(id) == prev.is_member(id),
+            prev.is_member(member),
+            prev.is_best_succ(member, index),
+        ensures self.is_best_succ(member, new_index), new_index <= index,
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let old_host = prev.host_states.index(member);
+        let new_host = self.host_states.index(member);
+        let old = old_host.successors();
+        let new = new_host.successors();
+        let witness = if new == old {
+            index
+        } else {
+            let label = choose |label: SystemAction|
+                #[trigger] self.non_join_action_with_current_replies(prev, label);
+            let (id, action, sent) = match label {
+                SystemAction::Host { id, action, sent, .. } => (id, action, sent),
+                _ => {
+                    assert(false);
+                    return 0;
+                },
+            };
+            assert(id == member);
+            let received = action.received_packet();
+            new_host.action_projects_to_step(&old_host, prev.host_states, action, sent);
+            new_host.live_step_successor_effect(&old_host, prev.host_states, received, sent);
+            if let Some(packet) = received {
+                let (peer, _) = packet.stabilization_reply().unwrap();
+                assert(new[0] == peer);
+                assert(self.is_member(peer));
+                0
+            } else {
+                assert(index > 0);
+                assert(new[index - 1] == old[index]);
+                index - 1
+            }
+        };
+        self.first_live_successor_at_or_before(member, witness)
+    }
+
     spec fn has_current_stabilization_reply(self, received: Option<Packet>) -> bool {
         match received {
             Some(packet) => match packet.stabilization_reply() {

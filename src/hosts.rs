@@ -42,10 +42,29 @@ pub struct Packet {
 }
 
 impl Packet {
+    pub(crate) closed spec fn endpoints(self) -> (HostID, HostID) {
+        (self.src, self.dst)
+    }
+
     pub(crate) closed spec fn stabilization_reply(self) -> Option<(HostID, Seq<HostID>)> {
         match self.msg {
             Message::StabilizeFromSuccessorReply { succ_list, .. }
             | Message::StabilizeFromPredecessorReply { succ_list, .. } => Some((self.src, succ_list)),
+            _ => None,
+        }
+    }
+
+    pub(crate) closed spec fn successor_request(self) -> Option<(HostID, HostID, nat)> {
+        match self.msg {
+            Message::StabilizeFromSuccessorReq { request_id } => Some((self.src, self.dst, request_id)),
+            _ => None,
+        }
+    }
+
+    pub(crate) closed spec fn successor_reply_to(self) -> Option<(HostID, HostID, nat)> {
+        match self.msg {
+            Message::StabilizeFromSuccessorReply { request_id, .. } =>
+                Some((self.dst, self.src, request_id)),
             _ => None,
         }
     }
@@ -97,6 +116,17 @@ impl HostState {
 
     pub(crate) closed spec fn predecessor(&self) -> HostID {
         self.predecessor
+    }
+
+    pub(crate) closed spec fn request_counter(&self) -> nat {
+        self.next_request_id
+    }
+
+    pub(crate) closed spec fn pending_successor_request(&self) -> Option<(HostID, nat)> {
+        match self.pending_request {
+            Some((peer, Message::StabilizeFromSuccessorReq { request_id })) => Some((peer, request_id)),
+            _ => None,
+        }
     }
 
     /// Compares the full host state, including the order of successors.

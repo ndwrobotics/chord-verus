@@ -1,42 +1,50 @@
 use super::SpecState;
+use crate::hosts::R;
 use crate::ring::{between, clockwise_order, clockwise_rank, unskipped_arc_advances, HostID};
 use vstd::prelude::*;
 
 verus! {
 
 impl SpecState {
-    proof fn first_live_successor_exists(self, member: HostID, live_index: int)
+    pub(super) proof fn first_live_successor_at_or_before(self, member: HostID, live_index: int)
+        -> (index: int)
         requires
             self.is_member(member),
             0 <= live_index < self.host_states.index(member).successors().len(),
             self.is_member(self.host_states.index(member).successors()[live_index]),
         ensures
-            exists |i: int| self.is_best_succ(member, i),
+            self.is_best_succ(member, index),
+            index <= live_index,
         decreases live_index,
     {
         if !self.is_best_succ(member, live_index) {
             let successors = self.host_states.index(member).successors();
             let earlier = choose |i: int| 0 <= i < live_index
                 && self.is_member(#[trigger] successors[i]);
-            self.first_live_successor_exists(member, earlier);
+            self.first_live_successor_at_or_before(member, earlier)
+        } else {
+            live_index
         }
     }
 
-    proof fn best_successor_is_live(self, member: HostID) -> (index: int)
+    pub(super) proof fn best_successor_is_live(self, member: HostID) -> (index: int)
         requires
             self.one_live_successor(),
             self.is_member(member),
         ensures
             self.is_best_succ(member, index),
             self.best_succ(member) == Some(self.host_states.index(member).successors()[index]),
+            self.host_states.index(member).successors().len() == R ==> 0 <= index < R,
     {
         broadcast use vstd::seq::group_seq_axioms;
 
         let successors = self.host_states.index(member).successors();
         let live = choose |id: HostID| successors.contains(id) && self.is_member(id);
         let live_index = choose |i: int| 0 <= i < successors.len() && successors[i] == live;
-        self.first_live_successor_exists(member, live_index);
-        choose |i: int| self.is_best_succ(member, i)
+        let index = self.first_live_successor_at_or_before(member, live_index);
+        let best = choose |i: int| self.is_best_succ(member, i);
+        assert(index == best);
+        index
     }
 
     proof fn best_successor_does_not_skip(self, member: HostID, principal: HostID)

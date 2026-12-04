@@ -13,5 +13,10 @@
   invariant-satisfying state. Reachability of that state from initialization
   is a separate obligation.
   [Preservation proof](src/system/preservation.rs) · [Reply handling](src/hosts.rs)
-- [ ] Prove invariant preservation for join.
+- [ ] Prove join-step preservation for a valid `SpecExecution`. If a step adds
+  a live member and its pre-state satisfies Zave's invariant and
+  `live_hosts_well_formed()`, prove that both facts hold in the post-state.
+  Use the proof to discharge the join case of
+  `SpecExecution::invariant_preservation_assumptions`.
+  [Convergence specification](src/system/convergence.rs)
 - [ ] Describe the lookup/join protocol fully

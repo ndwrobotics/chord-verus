@@ -5,6 +5,70 @@ use vstd::prelude::*;
 verus! {
 
 impl HostState {
+    pub(crate) proof fn start_stabilization_requests_first_successor(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, sent: Option<Packet>,
+    )
+        requires self.step_with_action(prev, hosts, HostAction::StartStabilize, sent),
+        ensures
+            prev.pending_successor_request().is_none(),
+            self.pending_successor_request() == Some((prev.successors()[0], prev.request_counter())),
+    {
+    }
+
+    pub(crate) proof fn host_action_preserves_request_counter(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+    )
+        requires self.step_with_action(prev, hosts, action, sent),
+        ensures self.request_counter() >= prev.request_counter(),
+    {
+    }
+
+    pub(crate) proof fn sent_successor_request_uses_allocated_id(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Packet,
+    )
+        requires self.step_with_action(prev, hosts, action, Some(sent)), sent.successor_request().is_some(),
+        ensures
+            sent.successor_request().unwrap().0 == self.id(),
+            sent.successor_request().unwrap().2 < self.request_counter(),
+    {
+    }
+
+    pub(crate) proof fn sent_successor_reply_answers_request(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Packet,
+    )
+        requires self.step_with_action(prev, hosts, action, Some(sent)), sent.successor_reply_to().is_some(),
+        ensures
+            prev.is_live(),
+            sent.successor_reply_to().unwrap().1 == self.id(),
+            action.received_packet().is_some(),
+            action.received_packet().unwrap().successor_request() == sent.successor_reply_to(),
+    {
+    }
+
+    pub(crate) proof fn completed_successor_request_effect(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+        peer: HostID, request_id: nat,
+    )
+        requires
+            self.step_with_action(prev, hosts, action, sent),
+            prev.is_live(), self.is_live(),
+            prev.pending_successor_request() == Some((peer, request_id)),
+            self.pending_successor_request() != Some((peer, request_id)),
+        ensures
+            if action is Timeout {
+                prev.successors().len() > 0 && peer == prev.successors()[0]
+                    && !(hosts.contains_key(peer) && hosts.index(peer).is_live())
+                    && self.successors() == prev.successors().skip(1).push(prev.successors().last().clockwise_next())
+            } else {
+                action is HandlePacket && action.received_packet().is_some()
+                    && action.received_packet().unwrap().successor_reply_to() == Some((self.id(), peer, request_id))
+                    && self.successors().len() > 0 && self.successors()[0] == peer
+            },
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        assert(seq![peer][0] == peer);
+    }
+
     pub(crate) proof fn valid_id_and_successors(&self)
         requires self.has_valid_positions(),
         ensures
