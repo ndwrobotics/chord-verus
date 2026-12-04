@@ -21,8 +21,8 @@ verus! {
 
 
 ghost struct SpecState {
-    host_states: Map<HostID, HostState>,
-    network: Set<Packet>
+    pub host_states: Map<HostID, HostState>,
+    pub network: Set<Packet>
 }
 
 ghost enum SystemAction {
@@ -180,15 +180,19 @@ impl SpecState {
 }
 
 ghost struct SpecExecution {
-    trace: spec_fn(nat) -> SpecState,
+    pub _trace: spec_fn(nat) -> SpecState,
     actions: spec_fn(nat) -> SystemAction,
 }
 
 impl SpecExecution {
+    spec fn trace(self, t: nat) -> SpecState {
+        (self._trace)(t)
+    }
+
     /// Edge `t` connects state `t` to state `t + 1`.
     spec fn valid_step_at(self, t: nat) -> bool {
         let label = (self.actions)(t);
-        (self.trace)(t + 1).next_with_action((self.trace)(t), label)
+        self.trace(t + 1).next_with_action(self.trace(t), label)
             && match label {
                 SystemAction::Host { action, received_from, .. } => {
                     match (action.received_packet(), received_from) {
@@ -204,7 +208,8 @@ impl SpecExecution {
     }
 
     spec fn is_valid(self) -> bool {
-        (self.trace)(0).init() && forall |t: nat| #[trigger] self.valid_step_at(t)
+        self.trace(0).init()
+            && forall |t: nat| #[trigger] self.valid_step_at(t)
     }
 }
 

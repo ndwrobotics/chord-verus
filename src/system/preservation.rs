@@ -21,6 +21,99 @@ impl SpecState {
         forall |id: HostID| #[trigger] self.is_member(id) ==> self.live_host_well_formed(id)
     }
 
+    pub(super) proof fn well_formed_hosts_have_fixed_successor_lengths(self)
+        requires self.live_hosts_well_formed(),
+        ensures self.fixed_successor_lengths(),
+    {
+    }
+
+    pub(super) proof fn live_host_pointer_guards(self, member: HostID)
+        requires self.live_hosts_well_formed(), self.is_member(member),
+        ensures
+            self.host_states.index(member).id() == member,
+            self.host_states.index(member).pending_stabilization_is_closer(),
+    {
+    }
+
+    /// A list-changing step either drops a dead head or copies a live peer's current list.
+    pub(super) proof fn changed_successor_list_source(
+        self, prev: Self, member: HostID,
+    ) -> (source: Option<HostID>)
+        requires
+            self.next_non_join_with_current_replies(prev),
+            prev.live_hosts_well_formed(),
+            prev.is_member(member), self.is_member(member),
+            self.host_states.index(member).successors() != prev.host_states.index(member).successors(),
+        ensures
+            ({
+                let old = prev.host_states.index(member).successors();
+                let new = self.host_states.index(member).successors();
+                old.len() > 0 && match source {
+                    Some(peer) => prev.is_member(peer) && new[0] == peer
+                        && prev.host_states.index(peer).successors().len() == R
+                        && new == seq![peer] + prev.host_states.index(peer).successors().take((R - 1) as int),
+                    None => !prev.is_member(old[0]) && new == old.skip(1).push(old.last().clockwise_next()),
+                }
+            }),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let label = choose |label: SystemAction|
+            #[trigger] self.non_join_action_with_current_replies(prev, label);
+        let (id, action, sent) = match label {
+            SystemAction::Host { id, action, sent, .. } => (id, action, sent),
+            _ => {
+                assert(false);
+                return None;
+            },
+        };
+        assert(id == member);
+        let old_host = prev.host_states.index(member);
+        let new_host = self.host_states.index(member);
+        let received = action.received_packet();
+        new_host.action_projects_to_step(&old_host, prev.host_states, action, sent);
+        new_host.live_step_successor_effect(&old_host, prev.host_states, received, sent);
+        if let Some(packet) = received {
+            let (peer, _) = packet.stabilization_reply().unwrap();
+            assert(seq![peer][0] == peer);
+            Some(peer)
+        } else {
+            None
+        }
+    }
+
+    pub(super) proof fn best_successor_index_does_not_increase(
+        self, prev: Self, member: HostID, index: int,
+    ) -> (new_index: int)
+        requires
+            self.next_non_join_with_current_replies(prev),
+            prev.live_hosts_well_formed(),
+            forall |id: HostID| #[trigger] self.is_member(id) == prev.is_member(id),
+            prev.is_member(member),
+            prev.is_best_succ(member, index),
+        ensures self.is_best_succ(member, new_index), new_index <= index,
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let old = prev.host_states.index(member).successors();
+        let new = self.host_states.index(member).successors();
+        let witness = if new == old {
+            index
+        } else {
+            let source = self.changed_successor_list_source(prev, member);
+            if let Some(peer) = source {
+                assert(self.is_member(peer));
+                0
+            } else {
+                assert(index > 0);
+                assert(new[index - 1] == old[index]);
+                index - 1
+            }
+        };
+        self.first_live_successor_at_or_before(member, witness)
+    }
+
     spec fn has_current_stabilization_reply(self, received: Option<Packet>) -> bool {
         match received {
             Some(packet) => match packet.stabilization_reply() {
@@ -87,8 +180,8 @@ impl SpecState {
             },
             SystemAction::Host { id, action, sent, .. } => (id, action, sent),
         };
-        if action is DiscardStaleReply {
-            self.stale_reply_discard_stutters(prev, id, action, sent);
+        if action.is_discard() {
+            self.packet_discard_stutters(prev, id, action, sent);
             return;
         }
         if prev.is_member(id) && !self.is_member(id) {

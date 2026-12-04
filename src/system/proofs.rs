@@ -17,10 +17,10 @@ proof fn bootstrap_initializes_request_state(state: SpecState, id: HostID)
 }
 
 impl SpecState {
-    pub(super) proof fn stale_reply_discard_stutters(
+    pub(super) proof fn packet_discard_stutters(
         self, prev: Self, id: HostID, action: HostAction, sent: Option<Packet>,
     )
-        requires self.updates_host(prev, id, action, sent), action is DiscardStaleReply,
+        requires self.updates_host(prev, id, action, sent), action.is_discard(),
         ensures self == prev,
     {
         broadcast use vstd::map::group_map_lemmas;
@@ -54,8 +54,8 @@ proof fn changed_existing_host_takes_step(prev: SpecState, next: SpecState, id: 
         },
         SystemAction::Host { id: stepped, action, sent, .. } => {
             assert(stepped == id);
-            if action is DiscardStaleReply {
-                next.stale_reply_discard_stutters(prev, id, action, sent);
+            if action.is_discard() {
+                next.packet_discard_stutters(prev, id, action, sent);
             } else {
                 next.host_states.index(id).action_projects_to_step(
                     &prev.host_states.index(id), prev.host_states, action, sent,

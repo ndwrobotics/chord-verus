@@ -24,6 +24,7 @@ When changing host semantics, inspect the corresponding `HostState::step` cases 
 ## Verus workflow
 
 - Put verified code inside `verus!` and import `vstd::prelude::*`. Use `spec fn` for mathematical definitions and transition predicates, `proof fn` for lemmas, and executable `fn` with `requires` and `ensures` for runtime behavior. Use ghost state for verification-only facts and `tracked` state when the proof needs ownership to be enforced. [Verus guide](https://verus-lang.github.io/verus/guide/)
+- Parenthesize block expressions in `requires` and `ensures` lists. For example, write `({ let valid = predicate(); valid }),`. Verus Analyzer can parse a bare block as the function body even when Verus accepts the contract.
 - Preserve the property when fixing a proof. Add a lemma, assertion, or narrowly scoped unfolding when the solver needs a missing fact. Keep any change to trusted assumptions or public contracts explicit.
 - Use Verus `0.2026.10.18.7d82994` and Rust `1.99.1` for the documented setup. [`Cargo.toml`](Cargo.toml) pins `vstd` to `0.0.0-2026-10-18-0147` and pins `verus_temporal_logic` to a Git revision. Keep the Verus toolchain and the direct and patched `vstd` versions compatible when upgrading.
 

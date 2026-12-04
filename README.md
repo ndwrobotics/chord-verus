@@ -12,8 +12,8 @@ A Verus model of Chord ring maintenance, written in Rust.
    best successors.
 3. See the [system invariant](src/system/invariant.rs) for live successors,
    principal members, and the extended successor-list properties. The
-   [convergence specification](src/system/convergence.rs) defines ideal ring
-   states and the goal after membership stabilizes.
+   [convergence proof](src/system/convergence.rs) defines ideal ring states
+   and proves eventual idealness under the convergence assumptions.
 
 ## Verification status
 
@@ -27,9 +27,17 @@ A Verus model of Chord ring maintenance, written in Rust.
   [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
 - Verus checks initialization from `SpecState::init` and preservation for
   non-join steps when list-changing stabilization replies carry the current
-  successor list of a live peer. Join, unrestricted stabilization replies,
-  and convergence remain open. [Preservation proof](src/system/preservation.rs) ·
+  successor list of a live peer. Preservation for joins and unrestricted
+  stabilization replies remains open. [Preservation proof](src/system/preservation.rs) ·
   [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
+- Verus checks that each rectify trigger is handled at most once and that,
+  after membership stabilizes, eventually every predecessor installed by
+  rectification is live. [Rectification proof](src/system/convergence/rectification.rs)
+- Verus checks that a valid, fair execution with stable membership eventually
+  reaches and stays in an ideal state under the documented preservation
+  assumptions. The proof establishes live first successors, correct first
+  successors and predecessors, and then correct successor-list tails.
+  [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
 - [`src/implementation/`](src/implementation/) is a scaffold for the executable
   protocol and its refinement proofs.
 
