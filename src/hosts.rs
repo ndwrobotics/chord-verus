@@ -55,7 +55,7 @@ impl Packet {
         (self.src, self.dst)
     }
 
-    pub(crate) closed spec fn stabilization_reply(self) -> Option<(HostID, Seq<HostID>)> {
+    pub(crate) open spec fn stabilization_reply(self) -> Option<(HostID, Seq<HostID>)> {
         match self.msg {
             Message::StabilizeFromSuccessorReply { succ_list, .. }
             | Message::StabilizeFromPredecessorReply { succ_list, .. } => Some((self.src, succ_list)),

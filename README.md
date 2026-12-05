@@ -42,8 +42,9 @@ A Verus model of Chord ring maintenance, written in Rust.
   ring whose initial state satisfies `SpecState::init`. It runs maintenance in
   round-robin order and routes queued packets through the driver. It defers
   unhandled notifications for busy hosts and schedules request-specific
-  timeouts using the driver's membership state. Each runner step refines
-  an action-labeled system step.
+  timeouts using the driver's membership state. It prioritizes both types of
+  stabilization reply before processing other work. Each runner step refines
+  an action-labeled system step and satisfies `next_non_join_with_current_replies`.
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

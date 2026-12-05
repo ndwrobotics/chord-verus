@@ -114,7 +114,7 @@ impl SpecState {
         self.first_live_successor_at_or_before(member, witness)
     }
 
-    spec fn has_current_stabilization_reply(self, received: Option<Packet>) -> bool {
+    pub(crate) open spec fn has_current_stabilization_reply(self, received: Option<Packet>) -> bool {
         match received {
             Some(packet) => match packet.stabilization_reply() {
                 Some((peer, snapshot)) =>
@@ -128,8 +128,22 @@ impl SpecState {
     /// The covered steps of the packet model. When a reply changes a live
     /// host's list, it must provide the live peer's current list, as in Zave's
     /// atomic query abstraction.
-    pub(super) closed spec fn next_non_join_with_current_replies(self, prev: Self) -> bool {
+    pub(crate) closed spec fn next_non_join_with_current_replies(self, prev: Self) -> bool {
         exists |label: SystemAction| #[trigger] self.non_join_action_with_current_replies(prev, label)
+    }
+
+    pub(crate) proof fn label_non_join_with_current_reply(self, prev: Self, label: SystemAction)
+        requires
+            self.next_with_action(prev, label),
+            match label {
+                SystemAction::Host { id, action, .. } =>
+                    (self.is_member(id) ==> prev.is_member(id))
+                        && prev.has_current_stabilization_reply(action.received_packet()),
+                _ => true,
+            },
+        ensures self.next_non_join_with_current_replies(prev),
+    {
+        assert(self.non_join_action_with_current_replies(prev, label));
     }
 
     spec fn non_join_action_with_current_replies(self, prev: Self, label: SystemAction) -> bool {

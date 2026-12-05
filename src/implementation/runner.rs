@@ -2,14 +2,14 @@
 
 use super::{
     driver::{Driver, Event, Outcome, RequestTimer, TimerStatus},
-    CounterExhausted, HostState,
+    CounterExhausted, HostState, Message,
 };
 use crate::{hosts::R, ring::HostID};
 use std::collections::HashMap;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::proofs::model_hosts_insert;
+use super::{proofs::model_hosts_insert, Packet};
 #[cfg(verus_keep_ghost)]
 use crate::{
     ring::M,
@@ -27,9 +27,10 @@ enum Work {
 }
 
 impl Work {
-    spec fn has_valid_origin(self, send_count: nat) -> bool {
+    spec fn valid_for(self, sent: Seq<Packet>) -> bool {
         match self {
-            Self::Deliver { sent_index } => sent_index < send_count,
+            Self::Deliver { sent_index } => sent_index < sent.len()
+                && sent[sent_index as int].model().stabilization_reply().is_none(),
             Self::Timeout(_) => true,
         }
     }
@@ -39,6 +40,8 @@ pub(crate) struct Runner {
     driver: Driver,
     next_host: usize,
     queue: Vec<Work>,
+    /// The send index of the reply that must run before the ordinary queue.
+    immediate_reply: Option<usize>,
 }
 
 impl Runner {
@@ -53,8 +56,14 @@ impl Runner {
     pub(crate) closed spec fn valid(&self) -> bool {
         self.driver.valid_provenance()
             && self.next_host < BOOTSTRAP_SIZE
-            && forall |i: int| 0 <= i < self.queue@.len() ==>
-                #[trigger] self.queue@[i].has_valid_origin(self.driver.send_origins().len())
+            && (forall |i: int| 0 <= i < self.queue@.len() ==>
+                #[trigger] self.queue@[i].valid_for(self.driver.sent_packets()))
+            && match self.immediate_reply {
+                Some(index) => index < self.driver.sent_packets().len()
+                    && self.driver.sent_packets()[index as int].model().stabilization_reply().is_some()
+                    && self.driver.delivery_has_current_reply(Event::Deliver { sent_index: index }),
+                None => true,
+            }
     }
 
     pub(crate) fn new() -> (runner: Self)
@@ -97,7 +106,7 @@ impl Runner {
             assert(state.host_states.index(d).successors() =~= seq![a, b, c]);
             state.init_four_node_ring(a, b, c, d);
         }
-        Self { driver, next_host: 0, queue: Vec::new() }
+        Self { driver, next_host: 0, queue: Vec::new(), immediate_reply: None }
     }
 
     fn remove_work(&mut self, position: usize)
@@ -106,6 +115,7 @@ impl Runner {
             final(self).valid(),
             final(self).driver == old(self).driver,
             final(self).next_host == old(self).next_host,
+            final(self).immediate_reply == old(self).immediate_reply,
             final(self).queue@.len() + 1 == old(self).queue@.len(),
     {
         let ghost queue = self.queue@;
@@ -113,21 +123,31 @@ impl Runner {
         proof {
             broadcast use vstd::seq::group_seq_axioms;
             assert forall |i: int| 0 <= i < self.queue@.len() implies
-                #[trigger] self.queue@[i].has_valid_origin(self.driver.send_origins().len()) by {
+                #[trigger] self.queue@[i].valid_for(self.driver.sent_packets()) by {
                 let prior = if i < position { i } else { i + 1 };
                 assert(self.queue@[i] == queue[prior]);
             };
         }
     }
 
-    fn enqueue_send(&mut self, sent_index: usize)
-        requires old(self).valid(), sent_index < old(self).driver.send_origins().len(),
+    fn schedule_send(&mut self, sent_index: usize)
+        requires
+            old(self).valid(),
+            old(self).immediate_reply.is_none(),
+            sent_index < old(self).driver.sent_packets().len(),
+            old(self).driver.delivery_has_current_reply(Event::Deliver { sent_index }),
         ensures
             final(self).valid(),
             final(self).driver == old(self).driver,
             final(self).next_host == old(self).next_host,
     {
         let packet = self.driver.sent_packet(sent_index);
+        if matches!(packet.msg, Message::StabilizeFromSuccessorReply { .. }
+            | Message::StabilizeFromPredecessorReply { .. })
+        {
+            self.immediate_reply = Some(sent_index);
+            return;
+        }
         self.queue.push(Work::Deliver { sent_index });
         if let Some(timer) = RequestTimer::for_packet(packet) {
             self.queue.push(Work::Timeout(timer));
@@ -143,7 +163,8 @@ impl Runner {
             final(self).driver == old(self).driver,
             final(self).next_host == old(self).next_host,
             match selection {
-                Some((position, _, _)) => position < final(self).queue@.len(),
+                Some((position, _, event)) => position < final(self).queue@.len()
+                    && final(self).driver.delivery_has_current_reply(event),
                 None => true,
             },
     {
@@ -156,7 +177,7 @@ impl Runner {
                 position <= self.queue@.len(),
             decreases self.queue@.len() - position,
         {
-            assert(self.queue@[position as int].has_valid_origin(self.driver.send_origins().len()));
+            assert(self.queue@[position as int].valid_for(self.driver.sent_packets()));
             match self.queue[position] {
                 Work::Deliver { sent_index } => {
                     let packet = self.driver.sent_packet(sent_index);
@@ -180,12 +201,13 @@ impl Runner {
         None
     }
 
-    /// Runs one eligible queued event, or gives the next host a stabilization
-    /// turn when nothing in the queue can run.
+    /// Delivers a just-sent stabilization reply before any other event.
+    /// Otherwise runs queued work or gives the next host a stabilization turn.
     pub(crate) fn step(&mut self) -> (result: Result<Outcome, CounterExhausted>)
         requires old(self).valid(),
         ensures
             final(self).valid(),
+            final(self).model().next_non_join_with_current_replies(old(self).model()),
             ({
                 let before = old(self).actions();
                 let action = final(self).actions()[before.len() as int];
@@ -194,27 +216,44 @@ impl Runner {
                     && action.has_valid_origin(before.len(), |t: nat| before[t as int])
             }),
     {
-        let (position, id, event) = match self.next_work() {
-            Some((position, id, event)) => (Some(position), id, event),
-            None => (None, HostID::new(self.next_host as u64), Event::Stabilize),
+        let immediate_reply = self.immediate_reply;
+        let (position, id, event) = if let Some(index) = immediate_reply {
+            let packet = self.driver.sent_packet(index);
+            (None, packet.dst, Event::Deliver { sent_index: index })
+        } else {
+            match self.next_work() {
+                Some((position, id, event)) => (Some(position), id, event),
+                None => (None, HostID::new(self.next_host as u64), Event::Stabilize),
+            }
         };
-        let ghost send_count = self.driver.send_origins().len();
+        let ghost sent = self.driver.sent_packets();
         let ghost queue = self.queue@;
+        let ghost before = self.driver.model();
+        assert(self.driver.delivery_has_current_reply(event));
         let result = self.driver.step(id, event);
-        assert(send_count <= self.driver.send_origins().len());
-        assert forall |i: int| 0 <= i < self.queue@.len() implies
-            #[trigger] self.queue@[i].has_valid_origin(self.driver.send_origins().len()) by {
-            assert(queue[i].has_valid_origin(send_count));
-        };
+        // An error records a stutter, so the reserved reply stays current for a retry.
+        if result.is_ok() {
+            self.immediate_reply = None;
+        }
+        proof {
+            broadcast use vstd::seq::group_seq_axioms;
+            assert forall |i: int| 0 <= i < self.queue@.len() implies
+                #[trigger] self.queue@[i].valid_for(self.driver.sent_packets()) by {
+                assert(queue[i].valid_for(sent));
+            };
+            if result is Err {
+                assert(self.driver.model() == before);
+            }
+        }
         assert(self.valid());
         if result.is_ok() {
             if let Some(position) = position {
                 self.remove_work(position);
-            } else {
+            } else if immediate_reply.is_none() {
                 self.next_host = (self.next_host + 1) % BOOTSTRAP_SIZE;
             }
             if let Ok(Outcome::Applied { sent_index: Some(index) }) = result {
-                self.enqueue_send(index);
+                self.schedule_send(index);
             }
         }
         result
@@ -228,6 +267,92 @@ mod tests {
     use super::{Driver, Event, HostState, Outcome, RequestTimer, Runner, Work, BOOTSTRAP_SIZE};
     use crate::{implementation::Message, ring::HostID};
     use std::collections::HashMap;
+
+    fn runner_with_reply_before_ready_timeout(
+        query_predecessor: bool,
+        requester_counter: u64,
+    ) -> (Runner, usize) {
+        let host = |id, successors: [u64; 3], predecessor| {
+            HostState::new(HostID::new(id), successors.map(HostID::new), HostID::new(predecessor))
+        };
+        let mut requester = if query_predecessor {
+            host(0, [4, 6, 2], 6)
+        } else {
+            host(0, [2, 4, 6], 6)
+        };
+        requester.next_request_id = requester_counter;
+        let mut driver = Driver::new(HashMap::from([
+            (0, requester),
+            (2, host(2, [3, 4, 6], 0)),
+            (4, host(4, [6, 0, 2], 2)),
+            (6, host(6, [0, 2, 4], 4)),
+        ]));
+        // Host 2 has a ready timeout that would remove dead host 3 from its list.
+        assert!(matches!(driver.step(HostID::new(2), Event::Stabilize).unwrap(),
+            Outcome::Applied { sent_index: Some(0) }));
+        assert!(matches!(driver.step(HostID::new(0), Event::Stabilize).unwrap(),
+            Outcome::Applied { sent_index: Some(1) }));
+        let request = if query_predecessor {
+            assert!(matches!(driver.step(HostID::new(4), Event::Deliver { sent_index: 1 }).unwrap(),
+                Outcome::Applied { sent_index: Some(2) }));
+            assert!(matches!(driver.step(HostID::new(0), Event::Deliver { sent_index: 2 }).unwrap(),
+                Outcome::Applied { sent_index: Some(3) }));
+            assert!(matches!(driver.sent_packet(3).msg, Message::StabilizeFromPredecessorReq { .. }));
+            3
+        } else {
+            1
+        };
+        let timer = RequestTimer::for_packet(driver.sent_packet(0)).unwrap();
+        (Runner {
+            driver,
+            next_host: 1,
+            queue: vec![Work::Deliver { sent_index: request }, Work::Timeout(timer)],
+            immediate_reply: None,
+        }, request + 1)
+    }
+
+    #[test]
+    fn stabilization_replies_run_before_a_timeout_that_would_stale_the_snapshot() {
+        for query_predecessor in [false, true] {
+            let (mut runner, reply_index) = runner_with_reply_before_ready_timeout(query_predecessor, 0);
+            assert!(matches!(runner.step().unwrap(),
+                Outcome::Applied { sent_index: Some(index) } if index == reply_index));
+            match runner.driver.sent_packet(reply_index).msg {
+                Message::StabilizeFromSuccessorReply { succ_list, .. } if !query_predecessor =>
+                    assert_eq!(succ_list[0].value, 3),
+                Message::StabilizeFromPredecessorReply { succ_list, .. } if query_predecessor =>
+                    assert_eq!(succ_list[0].value, 3),
+                _ => panic!("unexpected stabilization reply"),
+            }
+
+            assert!(matches!(runner.step().unwrap(),
+                Outcome::Applied { sent_index: Some(index) } if index == reply_index + 1));
+            let trigger = runner.driver.sent_packet(reply_index + 1);
+            assert!(matches!(trigger.msg, Message::RectifyTrigger { .. }));
+            assert_eq!(trigger.src.value, 0);
+            assert_eq!(trigger.dst.value, 2);
+            assert_eq!(runner.next_host, 1);
+
+            assert!(matches!(runner.step().unwrap(),
+                Outcome::Applied { sent_index: Some(index) } if index == reply_index + 2));
+            let retry = runner.driver.sent_packet(reply_index + 2);
+            assert_eq!(retry.src.value, 2);
+            assert_eq!(retry.dst.value, 4);
+        }
+    }
+
+    #[test]
+    fn exhausted_reply_keeps_priority_over_a_ready_timeout() {
+        let (mut runner, reply_index) = runner_with_reply_before_ready_timeout(false, u64::MAX - 1);
+        assert!(matches!(runner.step().unwrap(),
+            Outcome::Applied { sent_index: Some(index) } if index == reply_index));
+        for _ in 0..2 {
+            assert!(runner.step().is_err());
+            assert_eq!(runner.immediate_reply, Some(reply_index));
+            assert!(matches!(runner.queue.as_slice(), [Work::Timeout(_)]));
+            assert_eq!(runner.next_host, 1);
+        }
+    }
 
     #[test]
     fn runner_defers_a_busy_trigger_until_the_recipient_finishes_its_query() {
@@ -247,8 +372,8 @@ mod tests {
                 Outcome::Applied { sent_index: Some(_) }
             ));
         }
-        runner.enqueue_send(2);
-        runner.enqueue_send(3);
+        runner.schedule_send(2);
+        runner.schedule_send(3);
 
         // The queued notification waits while the later request and reply run.
         // Once host 0 is idle, the original notification runs before newer work.
@@ -293,6 +418,7 @@ mod tests {
             ])),
             next_host: 0,
             queue: Vec::new(),
+            immediate_reply: None,
         };
 
         // The first timeout rotates the successors and sends a fresh request.

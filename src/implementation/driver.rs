@@ -110,6 +110,18 @@ impl Driver {
         self.send_edges@
     }
 
+    pub(crate) closed spec fn sent_packets(&self) -> Seq<Packet> {
+        self.history@
+    }
+
+    pub(crate) open spec fn delivery_has_current_reply(&self, event: Event) -> bool {
+        match event {
+            Event::Deliver { sent_index } if sent_index < self.sent_packets().len() =>
+                self.model().has_current_stabilization_reply(Some(self.sent_packets()[sent_index as int].model())),
+            _ => true,
+        }
+    }
+
     pub(crate) closed spec fn valid_provenance(&self) -> bool {
         self.send_edges@.len() == self.history@.len()
             && forall |index: int| 0 <= index < self.history@.len() ==> {
@@ -126,6 +138,7 @@ impl Driver {
     pub(crate) fn new(hosts: HashMap<u64, HostState>) -> (driver: Self)
         ensures
             driver.actions().len() == 0,
+            driver.sent_packets().len() == 0,
             driver.valid_provenance(),
             driver.model() == SpecState::from_parts(model_hosts(hosts@), Set::empty()),
     {
@@ -144,8 +157,11 @@ impl Driver {
     }
 
     pub(super) fn sent_packet(&self, sent_index: usize) -> (packet: Packet)
-        requires self.valid_provenance(), sent_index < self.send_origins().len(),
-        ensures self.actions()[self.send_origins()[sent_index as int] as int].sent_packet() == Some(packet.model()),
+        requires sent_index < self.sent_packets().len(),
+        ensures
+            packet == self.sent_packets()[sent_index as int],
+            self.valid_provenance() ==>
+                self.actions()[self.send_origins()[sent_index as int] as int].sent_packet() == Some(packet.model()),
     {
         self.history[sent_index]
     }
@@ -198,6 +214,9 @@ impl Driver {
         ensures
             final(self).valid_provenance(),
             final(self).model().next(old(self).model()),
+            old(self).delivery_has_current_reply(event) ==>
+                final(self).model().next_non_join_with_current_replies(old(self).model()),
+            final(self).sent_packets().take(old(self).sent_packets().len() as int) == old(self).sent_packets(),
             !matches!(result, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
             ({
                 let edge = old(self).actions().len();
@@ -211,9 +230,13 @@ impl Driver {
             }),
             match result {
                 Ok(Outcome::Applied { sent_index: Some(index) }) =>
-                    index == old(self).send_origins().len()
-                        && final(self).send_origins() == old(self).send_origins().push(old(self).actions().len()),
-                _ => final(self).send_origins() == old(self).send_origins(),
+                    index == old(self).sent_packets().len()
+                        && index == old(self).send_origins().len()
+                        && final(self).sent_packets().len() == index + 1
+                        && final(self).send_origins() == old(self).send_origins().push(old(self).actions().len())
+                        && final(self).delivery_has_current_reply(Event::Deliver { sent_index: index }),
+                _ => final(self).sent_packets() == old(self).sent_packets()
+                    && final(self).send_origins() == old(self).send_origins(),
             },
     {
         let ghost history = self.history@;
@@ -226,6 +249,10 @@ impl Driver {
             self.send_edges = Ghost(send_edges.push(edge));
         }
         proof {
+            broadcast use vstd::seq::group_seq_axioms;
+            if old(self).delivery_has_current_reply(event) {
+                self.model().label_non_join_with_current_reply(old(self).model(), action);
+            }
             assert forall |index: int| 0 <= index < self.history@.len() implies ({
                 let origin = #[trigger] self.send_edges@[index];
                 origin < self.actions@.len()
@@ -259,13 +286,20 @@ impl Driver {
             final(self).model().next_with_action(old(self).model(), dispatch.1@),
             dispatch.1@.has_valid_origin(old(self).actions@.len(), |t: nat| old(self).actions@[t as int]),
             event.labels(dispatch.0, id, dispatch.1@, old(self).send_origins()),
+            (old(self).delivery_has_current_reply(event) ==> match dispatch.1@ {
+                SystemAction::Host { id, action, .. } =>
+                    (final(self).model().is_member(id) ==> old(self).model().is_member(id))
+                        && old(self).model().has_current_stabilization_reply(action.received_packet()),
+                _ => true,
+            }),
             !matches!(dispatch.0, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
             match dispatch.0 {
                 Ok(Outcome::Applied { sent_index: Some(index) }) =>
                     index == old(self).history@.len()
                         && final(self).history@.len() == index + 1
                         && final(self).history@.take(index as int) == old(self).history@
-                        && dispatch.1@.sent_packet() == Some(final(self).history@[index as int].model()),
+                        && dispatch.1@.sent_packet() == Some(final(self).history@[index as int].model())
+                        && final(self).delivery_has_current_reply(Event::Deliver { sent_index: index }),
                 _ => final(self).history@ == old(self).history@ && dispatch.1@.sent_packet().is_none(),
             },
     {
@@ -348,6 +382,11 @@ impl Driver {
         proof {
             before.label_maintenance_step(id, next.model(), action, model_packet(sent), received_from);
             model_hosts_insert(self.hosts@, id, next);
+            if let Some(packet) = model_packet(sent) {
+                if let Some((peer, snapshot)) = packet.stabilization_reply() {
+                    assert(peer == id && next.model().is_live() && next.model().successors() == snapshot);
+                }
+            }
         }
         self.hosts.insert(id.value, next);
         let sent_index = match sent {

@@ -69,7 +69,7 @@ impl SpecState {
         Self { host_states, network }
     }
 
-    spec fn is_member(self, id: HostID) -> bool {
+    pub(crate) open spec fn is_member(self, id: HostID) -> bool {
         self.host_states.contains_key(id) && self.host_states.index(id).is_live()
     }
 
