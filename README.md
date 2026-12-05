@@ -81,6 +81,9 @@ A Verus model of Chord ring maintenance, written in Rust.
   list-changing stabilization replies carry a live sender's current list.
   Loopback tests exercise the transport and local event loop.
   [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
+- Verus checks that `LocalDriver`'s bounded first-successor walk resolves a key to
+  its unique live owner from any live start on an ideal ring.
+  [Ownership specification](src/system/routing.rs) · [LocalDriver lookup](src/implementation/local_driver/routing.rs)
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

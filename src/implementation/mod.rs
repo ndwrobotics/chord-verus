@@ -100,6 +100,7 @@ impl HostState {
         ensures
             host.refine().id() == id,
             host.refine().successors() == successors@,
+            host.refine().predecessor() == predecessor,
             host.refine().is_live(),
             host.refine().has_initial_request_state(),
             host.refine().has_valid_positions(),
