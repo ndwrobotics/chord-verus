@@ -72,7 +72,7 @@ impl Packet {
 
     pub(crate) closed spec fn message(self) -> Message { self.msg }
 
-    pub(crate) closed spec fn query_id(self) -> Option<nat> {
+    pub(crate) open spec fn query_id(self) -> Option<nat> {
         self.msg.query_id()
     }
 
@@ -491,6 +491,37 @@ impl HostState {
         }
     }
 
+    pub(crate) open spec fn reply_transition(&self, reply: Option<Packet>) -> Option<(Self, Option<Packet>)> {
+        match reply {
+            Some(packet) => Some((*self, Some(packet))),
+            None => None,
+        }
+    }
+
+    /// The transition selected by packet handling after the discard checks.
+    pub(crate) open spec fn packet_transition(&self, packet: Packet) -> Option<(Self, Option<Packet>)> {
+        let Packet { src, dst, msg } = packet;
+        match msg {
+            Message::StabilizeFromSuccessorReq { request_id } =>
+                self.reply_transition(self.stabilize_from_successor_response(src, dst, request_id)),
+            Message::StabilizeFromSuccessorReply { request_id, succ_list, prdc } =>
+                self.stabilize_from_successor_update(src, dst, request_id, succ_list, prdc),
+            Message::StabilizeFromPredecessorReq { request_id } =>
+                self.reply_transition(self.stabilize_from_predecessor_response(src, dst, request_id)),
+            Message::StabilizeFromPredecessorReply { request_id, succ_list } =>
+                self.stabilize_from_predecessor_update(src, dst, request_id, succ_list),
+            Message::RectifyTrigger { trigger_id } => self.rectification_request(src, dst, trigger_id),
+            Message::RectifyRequest { request_id, candidate } =>
+                self.reply_transition(self.rectification_response(src, dst, request_id, candidate)),
+            Message::RectifyResponse { request_id, candidate } =>
+                match self.rectification_update(src, dst, request_id, candidate) {
+                    Some(next) => Some((next, None)),
+                    None => None,
+                },
+            Message::Empty => None,
+        }
+    }
+
     /// Checks whether a protocol step with these packets can explain the host transition.
     /// Discarding a packet projects to stuttering at the system level.
     pub(crate) closed spec fn step(
@@ -524,36 +555,7 @@ impl HostState {
             HostAction::StartStabilize => sent.is_some()
                 && prev.stabilize_from_successor_req() == Some((*self, sent)),
             HostAction::Timeout => prev.handle_timeout(hosts_before) == Some((*self, sent)),
-            HostAction::HandlePacket { packet: Packet { src, dst, msg } } => match msg {
-                Message::StabilizeFromSuccessorReq { request_id } => {
-                    self.eq(prev) && sent.is_some()
-                        && prev.stabilize_from_successor_response(src, dst, request_id) == sent
-                },
-                Message::StabilizeFromSuccessorReply { request_id, succ_list, prdc } => {
-                    prev.stabilize_from_successor_update(src, dst, request_id, succ_list, prdc)
-                        == Some((*self, sent))
-                },
-                Message::StabilizeFromPredecessorReq { request_id } => {
-                    self.eq(prev) && sent.is_some()
-                        && prev.stabilize_from_predecessor_response(src, dst, request_id) == sent
-                },
-                Message::StabilizeFromPredecessorReply { request_id, succ_list } => {
-                    prev.stabilize_from_predecessor_update(src, dst, request_id, succ_list)
-                        == Some((*self, sent))
-                },
-                Message::RectifyTrigger { trigger_id } => {
-                    prev.rectification_request(src, dst, trigger_id) == Some((*self, sent))
-                },
-                Message::RectifyRequest { request_id, candidate } => {
-                    self.eq(prev) && sent.is_some()
-                        && prev.rectification_response(src, dst, request_id, candidate) == sent
-                },
-                Message::RectifyResponse { request_id, candidate } => {
-                    sent.is_none() && prev.rectification_update(src, dst, request_id, candidate)
-                        == Some(*self)
-                },
-                _ => false,
-            },
+            HostAction::HandlePacket { packet } => prev.packet_transition(packet) == Some((*self, sent)),
             HostAction::DiscardStaleReply { packet } => {
                 self.eq(prev) && sent.is_none() && prev.is_stale_reply(packet)
             },

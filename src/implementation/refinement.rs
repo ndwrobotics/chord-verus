@@ -165,6 +165,13 @@ pub(crate) open spec fn model_packet(packet: Option<Packet>) -> Option<hosts::Pa
     }
 }
 
+pub(crate) open spec fn executes(result: EventResult, expected: Option<(hosts::HostState, Option<hosts::Packet>)>) -> bool {
+    match expected {
+        Some((next, _)) if next.next_request_id > u64::MAX => result is Err,
+        _ => result is Ok && model_result(result) == expected,
+    }
+}
+
 pub(crate) open spec fn model_result(result: EventResult) -> Option<(hosts::HostState, Option<hosts::Packet>)> {
     match result {
         Ok(Some((next, sent))) => Some((next.model(), model_packet(sent))),

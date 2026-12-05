@@ -157,6 +157,18 @@ impl Driver {
         driver
     }
 
+    pub(super) proof fn sent_origin(&self, index: usize)
+        requires self.valid_provenance(), index < self.sent_packets().len(),
+        ensures
+            index < self.send_origins().len(),
+            ({
+                let origin = self.send_origins()[index as int];
+                origin < self.actions().len()
+                    && self.actions()[origin as int].sent_packet() == Some(self.sent_packets()[index as int].model())
+            }),
+    {
+    }
+
     pub(super) fn sent_packet(&self, sent_index: usize) -> (packet: Packet)
         requires sent_index < self.sent_packets().len(),
         ensures
@@ -179,7 +191,20 @@ impl Driver {
     }
 
     /// An unhandled trigger must wait for its live recipient to finish its current query.
-    pub(super) fn delivery_deferred(&self, packet: Packet) -> bool {
+    pub(super) open spec fn deferred(&self, packet: Packet) -> bool {
+        let states = self.model().host_states;
+        packet.model().rectify_trigger() matches Some(trigger)
+            && states.contains_key(packet.dst) && {
+                let host = states.index(packet.dst);
+                host.id() == packet.dst && host.is_live && host.pending_request.is_some()
+                    && !host.handled_rectify_trigger(trigger)
+            }
+    }
+
+    pub(super) fn delivery_deferred(&self, packet: Packet) -> (deferred: bool)
+        ensures deferred == self.deferred(packet),
+    {
+        broadcast use Set::lemma_map_by_contains;
         if let Message::RectifyTrigger { trigger_id } = packet.msg {
             if let Some(host) = self.hosts.get(&packet.dst.value) {
                 return host.id.value == packet.dst.value && host.is_live
@@ -189,18 +214,20 @@ impl Driver {
         false
     }
 
+    pub(super) open spec fn timer_current(&self, timer: RequestTimer) -> bool {
+        let states = self.model().host_states;
+        states.contains_key(timer.host) && {
+            let host = states.index(timer.host);
+            host.id() == timer.host && host.is_live()
+                && (host.pending_request matches Some((peer, request))
+                    && peer == timer.peer && request.query_id() == Some(timer.request_id as nat))
+        }
+    }
+
     pub(super) fn timer_status(&self, timer: RequestTimer) -> (status: TimerStatus)
-        ensures ({
-            let states = self.model().host_states;
-            let current = states.contains_key(timer.host) && {
-                let host = states.index(timer.host);
-                host.id() == timer.host && host.is_live()
-                    && (host.pending_request matches Some((peer, request))
-                        && peer == timer.peer && request.query_id() == Some(timer.request_id as nat))
-            };
-            let peer_live = states.contains_key(timer.peer) && states.index(timer.peer).is_live();
-            (status is Retired) == !current && (status is Ready) == (current && !peer_live)
-        }),
+        ensures
+            (status is Retired) == !self.timer_current(timer),
+            (status is Ready) == (self.timer_current(timer) && !self.model().is_member(timer.peer)),
     {
         broadcast use Set::lemma_map_by_contains;
         let host = match self.hosts.get(&timer.host.value) {
@@ -221,10 +248,59 @@ impl Driver {
         }
     }
 
+    pub(crate) open spec fn transition(&self, id: HostID, event: Event)
+        -> Option<(crate::hosts::HostState, Option<crate::hosts::Packet>)>
+    {
+        let states = self.model().host_states;
+        if !states.contains_key(id) || states.index(id).id != id {
+            None
+        } else {
+            let host = states.index(id);
+            match event {
+                Event::Stabilize => host.stabilize_from_successor_req(),
+                Event::Timeout { request_id } =>
+                    if host.pending_request matches Some((_, msg)) && msg.query_id() == Some(request_id as nat) {
+                        host.handle_timeout(states)
+                    } else {
+                        None
+                    },
+                Event::Deliver { sent_index } => {
+                    if sent_index < self.sent_packets().len() {
+                        host.packet_transition(self.sent_packets()[sent_index as int].model())
+                    } else {
+                        None
+                    }
+                },
+            }
+        }
+    }
+
+    pub(crate) open spec fn completes(
+        &self, before: &Self, id: HostID, event: Event, result: Result<Outcome, CounterExhausted>,
+    ) -> bool {
+        &&& (if let Some((next, packet)) = before.transition(id, event) {
+            if next.next_request_id <= u64::MAX {
+                self.model().host_states == before.model().host_states.insert(id, next)
+                    && match result {
+                        Ok(Outcome::Applied { sent_index: Some(index) }) => index < self.sent_packets().len()
+                            && packet == Some(self.sent_packets()[index as int].model()),
+                        Ok(Outcome::Applied { sent_index: None }) => packet.is_none(),
+                        _ => false,
+                    }
+            } else {
+                result is Err
+            }
+        } else {
+            !matches!(result, Ok(Outcome::Applied { .. })) && result is Ok
+        })
+        &&& (event is Deliver && !before.model().is_member(id) ==> matches!(result, Ok(Outcome::Ignored)))
+    }
+
     pub(crate) fn step(&mut self, id: HostID, event: Event) -> (result: Result<Outcome, CounterExhausted>)
         requires old(self).valid_provenance(),
         ensures
             final(self).valid_provenance(),
+            final(self).completes(old(self), id, event, result),
             final(self).model().next(old(self).model()),
             final(self).model().same_membership(old(self).model()),
             old(self).delivery_has_current_reply(event) ==>
@@ -293,6 +369,7 @@ impl Driver {
         -> (dispatch: (Result<Outcome, CounterExhausted>, Ghost<SystemAction>))
         requires old(self).valid_provenance(),
         ensures
+            final(self).completes(old(self), id, event, dispatch.0),
             final(self).actions@ == old(self).actions@,
             final(self).send_edges@ == old(self).send_edges@,
             final(self).model().next(old(self).model()),
@@ -317,6 +394,7 @@ impl Driver {
                 _ => final(self).history@ == old(self).history@ && dispatch.1@.sent_packet().is_none(),
             },
     {
+        broadcast use Set::lemma_map_by_contains;
         let ghost before = self.model();
         let ghost states = model_hosts(self.hosts@);
         let ghost history = self.history@;
@@ -332,6 +410,7 @@ impl Driver {
             broadcast use Set::lemma_map_by_contains;
             assert(states.contains_key(id));
             assert(states.index(id) == host.model());
+            assert(old(self).model().host_states.index(id) == host.model());
         }
         let ghost mut received_from = None::<nat>;
         let ghost action;
@@ -361,6 +440,20 @@ impl Driver {
                     action = HostAction::HandlePacket { packet: packet.model() };
                 }
                 let delivery = host.receive(packet);
+                assert(!host.is_live ==> matches!(delivery, Ok(Delivery::Ignored)));
+                assert(packet.dst != id || !host.is_live
+                    || host.model().is_stale_reply(packet.model())
+                    || (packet.model().rectify_trigger() matches Some(trigger)
+                        && host.model().handled_rectify_trigger(trigger))
+                    || super::refinement::executes(
+                        match delivery {
+                            Ok(Delivery::Handled(next, sent)) => Ok(Some((next, sent))),
+                            Ok(Delivery::Ignored) => Ok(None),
+                            Ok(Delivery::Discarded(_)) => arbitrary(),
+                            Err(error) => Err(error),
+                        },
+                        old(self).transition(id, event),
+                    ));
                 assert(refines_delivery(delivery, *host, states, packet.model()));
                 match delivery {
                     Ok(Delivery::Handled(next, sent)) => {

@@ -21,7 +21,7 @@ use crate::hosts;
 #[cfg(verus_keep_ghost)]
 use proofs::failure_refines_step;
 #[cfg(verus_keep_ghost)]
-use refinement::{model_hosts, model_result, model_triggers, refines_delivery, refines_step, trigger_membership};
+use refinement::{executes, model_hosts, model_result, model_triggers, refines_delivery, refines_step, trigger_membership};
 
 verus! {
 
@@ -204,7 +204,7 @@ impl HostState {
     }
 
     fn send_request(self, dst: HostID, msg: Message) -> (result: EventResult)
-        ensures result is Ok ==> model_result(result) == Some(self.model().send_request(dst, msg.model())),
+        ensures executes(result, Some(self.model().send_request(dst, msg.model()))),
     {
         match self.next_request_id.checked_add(1) {
             Some(next_request_id) => {
@@ -221,7 +221,7 @@ impl HostState {
     }
 
     fn send_rectify_trigger(mut self, dst: HostID) -> (result: EventResult)
-        ensures result is Ok ==> model_result(result) == Some(self.model().send_rectify_trigger(dst)),
+        ensures executes(result, Some(self.model().send_rectify_trigger(dst))),
     {
         let trigger_id = self.next_request_id;
         match trigger_id.checked_add(1) {
@@ -240,7 +240,7 @@ impl HostState {
 
     pub(crate) fn stabilize_from_successor_req(&self) -> (result: EventResult)
         ensures
-            result is Ok ==> model_result(result) == self.model().stabilize_from_successor_req(),
+            executes(result, self.model().stabilize_from_successor_req()),
             forall |states: Map<HostID, hosts::HostState>| refines_step(result, *self, states, hosts::HostAction::StartStabilize),
     {
         if !self.is_live || self.pending_request.is_some() {
@@ -260,8 +260,7 @@ impl HostState {
         prdc: HostID,
     ) -> (result: EventResult)
         requires self.is_live,
-        ensures result is Ok ==> model_result(result)
-            == self.model().stabilize_from_successor_update(src, self.id, request_id as nat, succ_list@, prdc),
+        ensures executes(result, self.model().stabilize_from_successor_update(src, self.id, request_id as nat, succ_list@, prdc)),
     {
         if src.value != self.successors[0].value {
             return Ok(None);
@@ -321,8 +320,25 @@ impl HostState {
     }
 
     pub(crate) fn receive(&self, packet: Packet) -> (result: Result<Delivery, CounterExhausted>)
-        ensures forall |states: Map<HostID, hosts::HostState>|
-            refines_delivery(result, *self, states, packet.model()),
+        ensures
+            forall |states: Map<HostID, hosts::HostState>| refines_delivery(result, *self, states, packet.model()),
+            if !self.is_live || packet.dst != self.id {
+                matches!(result, Ok(Delivery::Ignored))
+            } else if self.model().is_stale_reply(packet.model()) {
+                matches!(result, Ok(Delivery::Discarded(DiscardReason::StaleReply)))
+            } else if packet.model().rectify_trigger() matches Some(trigger)
+                && self.model().handled_rectify_trigger(trigger) {
+                matches!(result, Ok(Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)))
+            } else {
+                let transition = match result {
+                    Ok(Delivery::Handled(next, sent)) => Ok(Some((next, sent))),
+                    Ok(Delivery::Ignored) => Ok(None),
+                    Ok(Delivery::Discarded(_)) => arbitrary(),
+                    Err(error) => Err(error),
+                };
+                !matches!(result, Ok(Delivery::Discarded(_)))
+                    && executes(transition, self.model().packet_transition(packet.model()))
+            },
     {
         if !self.is_live || packet.dst.value != self.id.value {
             return Ok(Delivery::Ignored);
@@ -344,8 +360,10 @@ impl HostState {
 
     fn handle_packet(&self, packet: Packet) -> (result: EventResult)
         requires self.is_live, packet.dst == self.id,
-        ensures forall |states: Map<HostID, hosts::HostState>|
-            refines_step(result, *self, states, hosts::HostAction::HandlePacket { packet: packet.model() }),
+        ensures
+            forall |states: Map<HostID, hosts::HostState>|
+                refines_step(result, *self, states, hosts::HostAction::HandlePacket { packet: packet.model() }),
+            executes(result, self.model().packet_transition(packet.model())),
     {
         let src = packet.src;
         let reply = match packet.msg {
@@ -421,7 +439,15 @@ impl HostState {
 
     /// Applies a timer for the current request if its peer is absent or inactive.
     pub(crate) fn handle_timeout(&self, hosts_before: &HashMap<u64, Self>, timer_id: u64) -> (result: EventResult)
-        ensures refines_step(result, *self, model_hosts(hosts_before@), hosts::HostAction::Timeout),
+        ensures
+            refines_step(result, *self, model_hosts(hosts_before@), hosts::HostAction::Timeout),
+            executes(result,
+                if self.model().pending_request matches Some((_, msg)) && msg.query_id() == Some(timer_id as nat) {
+                    self.model().handle_timeout(model_hosts(hosts_before@))
+                } else {
+                    None
+                }),
+
     {
         let (peer, request) = match self.pending_request {
             Some(pending) if self.is_live => pending,

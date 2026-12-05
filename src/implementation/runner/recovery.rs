@@ -163,7 +163,7 @@ impl Runner {
         {
             let phase = edge % TURN_STEPS;
             let ghost origins = runner.driver.send_origins();
-            let (id, event, outcome) = runner.step_recorded();
+            let (id, event, outcome) = runner.step_recorded(Ghost(0nat));
             let ghost action = runner.actions()[edge as int];
             if phase == 0 {
                 if !matches!(event, Event::Stabilize) || id.value != ((edge / TURN_STEPS) % BOOTSTRAP_SIZE) as u64 {

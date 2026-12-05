@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod recovery;
+mod progress;
 
 verus! {
 
@@ -70,11 +71,14 @@ impl Runner {
 
     pub(crate) fn new() -> (runner: Self)
         ensures runner.model().init(), runner.actions().len() == 0, runner.valid(),
+            runner.round_boundary(), runner.round_capacity(1),
+            forall |rounds: nat| rounds * progress::MAX_ROUND_STEPS <= u64::MAX ==>
+                #[trigger] runner.round_capacity(rounds),
     {
         Self::bootstrap(false)
     }
 
-    spec fn has_bootstrap_members(state: SpecState) -> bool {
+    pub(crate) open spec fn has_bootstrap_members(state: SpecState) -> bool {
         forall |id: HostID| #[trigger] state.is_member(id) == (id.value < BOOTSTRAP_SIZE)
     }
 
@@ -82,16 +86,51 @@ impl Runner {
         ensures
             runner.model().init(), runner.actions().len() == 0, runner.valid(),
             Self::has_bootstrap_members(runner.model()),
+            runner.round_boundary(), runner.round_capacity(1),
+            forall |rounds: nat| rounds * progress::MAX_ROUND_STEPS <= u64::MAX ==>
+                #[trigger] runner.round_capacity(rounds),
             repair_predecessor ==> !runner.model().is_ideal(),
     {
         let a = HostID::new(0);
         let b = HostID::new(1);
         let c = HostID::new(2);
         let d = HostID::new(3);
-        let first = HostState::new(a, [b, c, d], d);
-        let second = HostState::new(b, [c, d, a], if repair_predecessor { d } else { a });
-        let third = HostState::new(c, [d, a, b], b);
-        let fourth = HostState::new(d, [a, b, c], c);
+        proof {
+            assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+            HostID::from_in_range(0);
+            HostID::from_in_range(1);
+            HostID::from_in_range(2);
+            HostID::from_in_range(3);
+        }
+        let runner = Self::with_predecessors([d, if repair_predecessor { d } else { a }, b, c]);
+        proof {
+            if repair_predecessor {
+                runner.model().skipped_predecessor_is_not_ideal(b, a);
+            }
+        }
+        runner
+    }
+
+    /// Starts maintenance with any in-range predecessor pointers, including absent peers.
+    pub(crate) fn with_predecessors(predecessors: [HostID; BOOTSTRAP_SIZE]) -> (runner: Self)
+        requires forall |i: int| 0 <= i < BOOTSTRAP_SIZE ==> (#[trigger] predecessors@[i]).well_formed(),
+        ensures
+            runner.model().init(), runner.actions().len() == 0, runner.valid(),
+            Self::has_bootstrap_members(runner.model()),
+            runner.round_boundary(), runner.round_capacity(1),
+            forall |rounds: nat| rounds * progress::MAX_ROUND_STEPS <= u64::MAX ==>
+                #[trigger] runner.round_capacity(rounds),
+            forall |id: HostID| #[trigger] runner.model().is_member(id) ==>
+                runner.model().host_states.index(id).predecessor == predecessors@[id.value as int],
+    {
+        let a = HostID::new(0);
+        let b = HostID::new(1);
+        let c = HostID::new(2);
+        let d = HostID::new(3);
+        let first = HostState::new(a, [b, c, d], predecessors[0]);
+        let second = HostState::new(b, [c, d, a], predecessors[1]);
+        let third = HostState::new(c, [d, a, b], predecessors[2]);
+        let fourth = HostState::new(d, [a, b, c], predecessors[3]);
 
         let mut hosts = HashMap::new();
         proof { model_hosts_insert(hosts@, a, first); }
@@ -125,11 +164,17 @@ impl Runner {
                     assert(id == a || id == b || id == c || id == d);
                 }
             };
-            if repair_predecessor {
-                state.skipped_predecessor_is_not_ideal(b, a);
-            }
         }
-        Self { driver, next_host: 0, queue: Vec::new(), immediate_reply: None }
+        let runner = Self { driver, next_host: 0, queue: Vec::new(), immediate_reply: None };
+        proof {
+            broadcast use vstd::seq::group_seq_axioms;
+            assert forall |id: HostID| #[trigger] runner.model().is_member(id) implies
+                runner.model().host_states.index(id).successors == progress::clockwise(id) by {
+                assert(id == a || id == b || id == c || id == d);
+            };
+            runner.bootstrap_round_ready();
+        }
+        runner
     }
 
     fn remove_work(&mut self, position: usize)
@@ -139,7 +184,7 @@ impl Runner {
             final(self).driver == old(self).driver,
             final(self).next_host == old(self).next_host,
             final(self).immediate_reply == old(self).immediate_reply,
-            final(self).queue@.len() + 1 == old(self).queue@.len(),
+            final(self).queue@ == old(self).queue@.remove(position as int),
     {
         let ghost queue = self.queue@;
         self.queue.remove(position);
@@ -163,28 +208,107 @@ impl Runner {
             final(self).valid(),
             final(self).driver == old(self).driver,
             final(self).next_host == old(self).next_host,
+            final(self).schedule_added(old(self).queue@, sent_index),
     {
         let packet = self.driver.sent_packet(sent_index);
         if matches!(packet.msg, Message::StabilizeFromSuccessorReply { .. }
             | Message::StabilizeFromPredecessorReply { .. })
         {
             self.immediate_reply = Some(sent_index);
+            assert(packet.model().stabilization_reply().is_some());
             return;
         }
+        assert(packet.model().stabilization_reply().is_none());
+        broadcast use vstd::seq::group_seq_axioms;
         self.queue.push(Work::Deliver { sent_index });
-        if let Some(timer) = RequestTimer::for_packet(packet) {
+        let timer = RequestTimer::for_packet(packet);
+        if let Some(timer) = timer {
             self.queue.push(Work::Timeout(timer));
+            assert(self.queue@.take(old(self).queue@.len() as int) =~= old(self).queue@);
+            assert(self.queue@[old(self).queue@.len() as int] == Work::Deliver { sent_index });
+            assert(self.queue@[old(self).queue@.len() as int + 1] == Work::Timeout(timer));
+            assert(Self::timer_matches(timer, packet));
         }
+        assert(self.schedule_added(old(self).queue@, sent_index));
+    }
+
+    spec fn timer_matches(timer: RequestTimer, packet: Packet) -> bool {
+        timer.host == packet.src && timer.peer == packet.dst
+            && packet.model().query_id() == Some(timer.request_id as nat)
+    }
+
+    spec fn schedule_added(&self, queue: Seq<Work>, index: usize) -> bool {
+        let packet = self.driver.sent_packets()[index as int];
+        if packet.model().stabilization_reply().is_some() {
+            self.immediate_reply == Some(index) && self.queue@ == queue
+        } else {
+            self.immediate_reply.is_none() && if packet.model().query_id().is_some() {
+                self.queue@.len() == queue.len() + 2
+                    && self.queue@.take(queue.len() as int) == queue
+                    && self.queue@[queue.len() as int] == Work::Deliver { sent_index: index }
+                    && (self.queue@[queue.len() as int + 1] matches Work::Timeout(timer)
+                        && Self::timer_matches(timer, packet))
+            } else {
+                self.queue@ == queue.push(Work::Deliver { sent_index: index })
+            }
+        }
+    }
+
+    spec fn retired(&self, index: int) -> bool {
+        self.queue@[index] matches Work::Timeout(timer) && !self.driver.timer_current(timer)
+    }
+
+    spec fn eligible(&self, index: int) -> Option<(HostID, Event)> {
+        match self.queue@[index] {
+            Work::Deliver { sent_index } => {
+                let packet = self.driver.sent_packets()[sent_index as int];
+                if self.driver.deferred(packet) { None }
+                else { Some((packet.dst, Event::Deliver { sent_index })) }
+            },
+            Work::Timeout(timer) => {
+                if self.driver.timer_current(timer) && !self.model().is_member(timer.peer) {
+                    Some((timer.host, Event::Timeout { request_id: timer.request_id }))
+                } else { None }
+            },
+        }
+    }
+
+    spec fn planned_work(&self, retired: nat) -> Option<(usize, HostID, Event)> {
+        if retired == self.queue@.len() {
+            None
+        } else if let Some((id, event)) = self.eligible(retired as int) {
+            Some((0, id, event))
+        } else if let Some((id, event)) = self.eligible(retired as int + 1) {
+            Some((1, id, event))
+        } else {
+            None
+        }
+    }
+
+    /// The scan can remove a retired prefix and skip one waiting entry.
+    spec fn scan_plan(&self, retired: nat) -> bool {
+        retired <= self.queue@.len()
+            && (forall |i: int| 0 <= i < retired ==> #[trigger] self.retired(i))
+            && (retired < self.queue@.len() ==> (
+                self.eligible(retired as int).is_some()
+                    || (!self.retired(retired as int) && retired + 1 < self.queue@.len()
+                        && self.eligible(retired as int + 1).is_some())
+            ))
     }
 
     /// Selects the oldest eligible work. Retired timers can be removed
     /// without a protocol step because their request is no longer outstanding.
-    fn next_work(&mut self) -> (selection: Option<(usize, HostID, Event)>)
+    fn next_work(&mut self, Ghost(retired): Ghost<nat>) -> (selection: Option<(usize, HostID, Event)>)
         requires old(self).valid(),
         ensures
             final(self).valid(),
             final(self).driver == old(self).driver,
             final(self).next_host == old(self).next_host,
+            final(self).immediate_reply == old(self).immediate_reply,
+            old(self).scan_plan(retired) ==> (
+                final(self).queue@ == old(self).queue@.skip(retired as int)
+                    && selection == old(self).planned_work(retired)
+            ),
             match selection {
                 Some((position, _, event)) => position < final(self).queue@.len()
                     && final(self).driver.delivery_has_current_reply(event),
@@ -192,15 +316,38 @@ impl Runner {
             },
     {
         let mut position = 0;
+        let ghost mut removed = 0nat;
         while position < self.queue.len()
             invariant
                 self.valid(),
                 self.driver == old(self).driver,
                 self.next_host == old(self).next_host,
                 position <= self.queue@.len(),
+                self.immediate_reply == old(self).immediate_reply,
+                old(self).scan_plan(retired) ==> (
+                    removed <= retired && position <= 1
+                        && (position == 1 ==> removed == retired
+                            && old(self).planned_work(retired) matches Some((1, _, _)))
+                        && (removed < retired ==> position == 0)
+                        && self.queue@ == old(self).queue@.skip(removed as int)
+                ),
             decreases self.queue@.len() - position,
         {
             assert(self.queue@[position as int].valid_for(self.driver.sent_packets()));
+            proof {
+                broadcast use vstd::seq::group_seq_axioms;
+                if old(self).scan_plan(retired) {
+                    assert(self.queue@[0] == old(self).queue@[removed as int]);
+                    if removed < retired {
+                        assert(old(self).retired(removed as int));
+                        assert(self.retired(0));
+                    } else {
+                        assert(self.queue@[position as int] == old(self).queue@[retired as int + position]);
+                        assert(self.eligible(position as int) == old(self).eligible(retired as int + position));
+                        assert(!self.retired(position as int));
+                    }
+                }
+            }
             match self.queue[position] {
                 Work::Deliver { sent_index } => {
                     let packet = self.driver.sent_packet(sent_index);
@@ -213,12 +360,21 @@ impl Runner {
                         return Some((position, timer.host, Event::Timeout { request_id: timer.request_id }));
                     },
                     TimerStatus::Retired => {
+                        assert(old(self).scan_plan(retired) ==> removed < retired);
                         self.remove_work(position);
+                        proof {
+                            broadcast use vstd::seq::group_seq_axioms;
+                            if old(self).scan_plan(retired) {
+                                assert(self.queue@ =~= old(self).queue@.skip((removed + 1) as int));
+                            }
+                            removed = removed + 1;
+                        }
                         continue;
                     },
                     TimerStatus::Waiting => {},
                 },
             }
+            assert(old(self).scan_plan(retired) ==> position == 0 && removed == retired);
             position += 1;
         }
         None
@@ -239,15 +395,58 @@ impl Runner {
                     && action.has_valid_origin(before.len(), |t: nat| before[t as int])
             }),
     {
-        let (_, _, result) = self.step_recorded();
+        let (_, _, result) = self.step_recorded(Ghost(0nat));
         result
     }
 
-    fn step_recorded(&mut self) -> (record: (HostID, Event, Result<Outcome, CounterExhausted>))
+    spec fn after_selection(
+        &self, queue: Seq<Work>, next_host: usize, result: Result<Outcome, CounterExhausted>,
+    ) -> bool {
+        self.next_host == next_host && match result {
+            Ok(Outcome::Applied { sent_index: Some(index) }) => self.schedule_added(queue, index),
+            _ => self.queue@ == queue && self.immediate_reply.is_none(),
+        }
+    }
+
+    fn step_recorded(&mut self, Ghost(retired): Ghost<nat>) -> (record: (HostID, Event, Result<Outcome, CounterExhausted>))
         requires old(self).valid(),
         ensures
             final(self).valid(),
             final(self).model().same_membership(old(self).model()),
+            !matches!(record.2, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
+            final(self).actions().take(old(self).actions().len() as int) == old(self).actions(),
+            final(self).driver.completes(&old(self).driver, record.0, record.1, record.2),
+            final(self).driver.sent_packets().take(old(self).driver.sent_packets().len() as int) == old(self).driver.sent_packets(),
+            match record.2 {
+                Ok(Outcome::Applied { sent_index: Some(index) }) =>
+                    index == old(self).driver.sent_packets().len()
+                        && final(self).driver.sent_packets().len() == index + 1
+                        && final(self).driver.send_origins() == old(self).driver.send_origins().push(old(self).actions().len()),
+                _ => final(self).driver.sent_packets() == old(self).driver.sent_packets()
+                    && final(self).driver.send_origins() == old(self).driver.send_origins(),
+            },
+            match old(self).immediate_reply {
+                Some(index) => record.1 == (Event::Deliver { sent_index: index })
+                    && record.0 == old(self).driver.sent_packets()[index as int].dst
+                    && (record.2 is Ok ==> final(self).after_selection(
+                        old(self).queue@, old(self).next_host, record.2,
+                    )),
+                None => old(self).scan_plan(retired) ==> {
+                    let queue = old(self).queue@.skip(retired as int);
+                    if queue.len() == 0 {
+                        record.1 is Stabilize && record.0.value == old(self).next_host
+                            && (record.2 is Ok ==> final(self).after_selection(
+                                queue, ((old(self).next_host + 1) % (BOOTSTRAP_SIZE as int)) as usize, record.2,
+                            ))
+                    } else {
+                        let (position, id, event) = old(self).planned_work(retired).unwrap();
+                        record.0 == id && record.1 == event
+                            && (record.2 is Ok ==> final(self).after_selection(
+                                queue.remove(position as int), old(self).next_host, record.2,
+                            ))
+                    }
+                },
+            },
             final(self).model().next_non_join_with_current_replies(old(self).model()),
             ({
                 let before = old(self).actions();
@@ -270,9 +469,15 @@ impl Runner {
             let packet = self.driver.sent_packet(index);
             (None, packet.dst, Event::Deliver { sent_index: index })
         } else {
-            match self.next_work() {
+            match self.next_work(Ghost(retired)) {
                 Some((position, id, event)) => (Some(position), id, event),
-                None => (None, HostID::new(self.next_host as u64), Event::Stabilize),
+                None => {
+                    proof {
+                        assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+                        HostID::from_in_range(self.next_host as u64);
+                    }
+                    (None, HostID::new(self.next_host as u64), Event::Stabilize)
+                },
             }
         };
         let ghost sent = self.driver.sent_packets();
@@ -280,6 +485,9 @@ impl Runner {
         let ghost before = self.driver.model();
         assert(self.driver.delivery_has_current_reply(event));
         let result = self.driver.step(id, event);
+        assert(self.actions().take(old(self).actions().len() as int) =~= old(self).actions()) by {
+            broadcast use vstd::seq::group_seq_axioms;
+        };
         // An error records a stutter, so the reserved reply stays current for a retry.
         if result.is_ok() {
             self.immediate_reply = None;
@@ -448,7 +656,7 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(runner.step().unwrap(), Outcome::Applied { sent_index: None }));
         }
-        assert!(runner.next_work().is_none());
+        assert!(runner.next_work(vstd::prelude::Ghost::assume_new()).is_none());
     }
 
     #[test]
