@@ -1,0 +1,94 @@
+//! Bounded traces of executable maintenance.
+
+use super::{SpecState, SystemAction};
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use crate::ring::HostID;
+
+verus! {
+
+pub(crate) ghost struct FiniteExecution {
+    pub states: Seq<SpecState>,
+    pub actions: Seq<SystemAction>,
+}
+
+impl FiniteExecution {
+    pub(crate) open spec fn valid_edge(self, edge: nat) -> bool {
+        let before = self.states[edge as int];
+        let after = self.states[(edge + 1) as int];
+        let action = self.actions[edge as int];
+        after.next_with_action(before, action)
+            && action.has_valid_origin(edge, |t: nat| self.actions[t as int])
+            && after.next_non_join_with_current_replies(before)
+    }
+
+    pub(crate) open spec fn is_valid(self) -> bool {
+        self.states.len() == self.actions.len() + 1 && self.states[0].init()
+            && (forall |edge: nat| edge < self.actions.len() ==> #[trigger] self.valid_edge(edge))
+    }
+
+    pub(crate) open spec fn membership_is_stable(self) -> bool {
+        forall |t: int| 0 <= t < self.states.len() ==>
+            #[trigger] self.states[t].same_membership(self.states[0])
+    }
+
+    pub(crate) open spec fn all_sends_dispatched(self) -> bool {
+        forall |sent: int| 0 <= sent < self.actions.len()
+            && #[trigger] self.actions[sent].sent_packet().is_some() ==>
+            exists |at: int| sent < at < self.actions.len()
+                && #[trigger] self.actions[at].dispatches_send(sent as nat)
+    }
+
+    pub(crate) open spec fn every_member_starts_each_round(self, rounds: nat, round_size: nat) -> bool {
+        forall |round: nat, id: HostID|
+            round < rounds && self.states[0].is_member(id) ==>
+            #[trigger] self.starts_in_round(id, round, round_size)
+    }
+
+    pub(crate) open spec fn starts_in_round(self, id: HostID, round: nat, round_size: nat) -> bool {
+        exists |at: int| round * round_size <= at < (round + 1) * round_size
+            && at < self.actions.len() && #[trigger] self.actions[at].starts_stabilization(id)
+    }
+
+    pub(crate) proof fn append(self, after: SpecState, action: SystemAction) -> (trace: Self)
+        requires
+            self.is_valid(),
+            self.membership_is_stable(),
+            after.next_with_action(self.states.last(), action),
+            after.next_non_join_with_current_replies(self.states.last()),
+            after.same_membership(self.states.last()),
+            action.has_valid_origin(self.actions.len(), |t: nat| self.actions[t as int]),
+        ensures
+            trace.is_valid(), trace.membership_is_stable(),
+            trace.states == self.states.push(after), trace.actions == self.actions.push(action),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        let trace = Self { states: self.states.push(after), actions: self.actions.push(action) };
+        assert forall |edge: nat| edge < trace.actions.len() implies
+            #[trigger] trace.valid_edge(edge) by {
+            if edge < self.actions.len() {
+                assert(self.valid_edge(edge));
+            }
+            let label = trace.actions[edge as int];
+            if let SystemAction::Host { received_from: Some(origin), .. } = label {
+                assert(self.actions[origin as int] == trace.actions[origin as int]);
+            }
+        };
+        assert forall |t: int| 0 <= t < trace.states.len() implies
+            #[trigger] trace.states[t].same_membership(trace.states[0]) by {
+            if t == self.states.len() {
+                assert(self.states.last() == self.states[self.states.len() - 1]);
+                assert(self.states.last().same_membership(self.states[0]));
+                assert forall |id: HostID| #[trigger] after.is_member(id) == self.states[0].is_member(id) by {
+                    assert(after.is_member(id) == self.states.last().is_member(id));
+                };
+            } else {
+                assert(self.states[t].same_membership(self.states[0]));
+            }
+        };
+        trace
+    }
+}
+
+} // verus!

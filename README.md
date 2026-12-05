@@ -45,6 +45,12 @@ A Verus model of Chord ring maintenance, written in Rust.
   timeouts using the driver's membership state. It prioritizes both types of
   stabilization reply before processing other work. Each runner step refines
   an action-labeled system step and satisfies `next_non_join_with_current_replies`.
+- The [bounded recovery demonstration](src/implementation/runner/recovery.rs)
+  starts with one incorrect predecessor. It checks that the first maintenance
+  turn repairs the ring and that every state through the remaining rounds is
+  ideal. Verus checks the successful trace for valid steps, stable membership,
+  dispatch of every send, and a successful stabilization start for each host
+  in each round.
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

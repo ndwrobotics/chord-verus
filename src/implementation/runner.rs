@@ -16,9 +16,11 @@ use crate::{
     system::{SpecState, SystemAction},
 };
 
+mod recovery;
+
 verus! {
 
-const BOOTSTRAP_SIZE: usize = R + 1;
+pub(crate) const BOOTSTRAP_SIZE: usize = R + 1;
 
 #[derive(Clone, Copy)]
 enum Work {
@@ -69,12 +71,25 @@ impl Runner {
     pub(crate) fn new() -> (runner: Self)
         ensures runner.model().init(), runner.actions().len() == 0, runner.valid(),
     {
+        Self::bootstrap(false)
+    }
+
+    spec fn has_bootstrap_members(state: SpecState) -> bool {
+        forall |id: HostID| #[trigger] state.is_member(id) == (id.value < BOOTSTRAP_SIZE)
+    }
+
+    fn bootstrap(repair_predecessor: bool) -> (runner: Self)
+        ensures
+            runner.model().init(), runner.actions().len() == 0, runner.valid(),
+            Self::has_bootstrap_members(runner.model()),
+            repair_predecessor ==> !runner.model().is_ideal(),
+    {
         let a = HostID::new(0);
         let b = HostID::new(1);
         let c = HostID::new(2);
         let d = HostID::new(3);
         let first = HostState::new(a, [b, c, d], d);
-        let second = HostState::new(b, [c, d, a], a);
+        let second = HostState::new(b, [c, d, a], if repair_predecessor { d } else { a });
         let third = HostState::new(c, [d, a, b], b);
         let fourth = HostState::new(d, [a, b, c], c);
 
@@ -105,6 +120,14 @@ impl Runner {
             assert(state.host_states.index(c).successors() =~= seq![d, a, b]);
             assert(state.host_states.index(d).successors() =~= seq![a, b, c]);
             state.init_four_node_ring(a, b, c, d);
+            assert forall |id: HostID| #[trigger] state.is_member(id) == (id.value < BOOTSTRAP_SIZE) by {
+                if id.value < BOOTSTRAP_SIZE {
+                    assert(id == a || id == b || id == c || id == d);
+                }
+            };
+            if repair_predecessor {
+                state.skipped_predecessor_is_not_ideal(b, a);
+            }
         }
         Self { driver, next_host: 0, queue: Vec::new(), immediate_reply: None }
     }
@@ -216,6 +239,32 @@ impl Runner {
                     && action.has_valid_origin(before.len(), |t: nat| before[t as int])
             }),
     {
+        let (_, _, result) = self.step_recorded();
+        result
+    }
+
+    fn step_recorded(&mut self) -> (record: (HostID, Event, Result<Outcome, CounterExhausted>))
+        requires old(self).valid(),
+        ensures
+            final(self).valid(),
+            final(self).model().same_membership(old(self).model()),
+            final(self).model().next_non_join_with_current_replies(old(self).model()),
+            ({
+                let before = old(self).actions();
+                let action = final(self).actions()[before.len() as int];
+                final(self).actions() == before.push(action)
+                    && final(self).model().next_with_action(old(self).model(), action)
+                    && action.has_valid_origin(before.len(), |t: nat| before[t as int])
+                    && record.1.labels(record.2, record.0, action, old(self).driver.send_origins())
+                    && action.sent_packet().is_some()
+                        == matches!(record.2, Ok(Outcome::Applied { sent_index: Some(_) }))
+                    && match record.2 {
+                        Ok(Outcome::Applied { sent_index: Some(index) }) =>
+                            final(self).driver.send_origins()[index as int] == before.len(),
+                        _ => true,
+                    }
+            }),
+    {
         let immediate_reply = self.immediate_reply;
         let (position, id, event) = if let Some(index) = immediate_reply {
             let packet = self.driver.sent_packet(index);
@@ -256,7 +305,7 @@ impl Runner {
                 self.schedule_send(index);
             }
         }
-        result
+        (id, event, result)
     }
 }
 

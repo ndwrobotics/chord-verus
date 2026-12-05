@@ -8,6 +8,8 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 mod convergence;
+mod finite;
+pub(crate) use finite::FiniteExecution;
 #[cfg(verus_keep_ghost)]
 mod invariant;
 #[cfg(verus_keep_ghost)]
@@ -45,6 +47,21 @@ impl SystemAction {
         }
     }
 
+    pub(crate) open spec fn dispatches_send(self, sent_at: nat) -> bool {
+        match self {
+            Self::Host { action, received_from: Some(origin), .. } =>
+                origin == sent_at && (action is HandlePacket || action.is_discard()),
+            _ => false,
+        }
+    }
+
+    pub(crate) open spec fn starts_stabilization(self, id: HostID) -> bool {
+        match self {
+            Self::Host { id: host, action, .. } => host == id && action is StartStabilize,
+            _ => false,
+        }
+    }
+
     /// Checks the send edge cited by a driver action that handles or discards a packet.
     pub(crate) open spec fn has_valid_origin(
         self, edge: nat, actions: spec_fn(nat) -> SystemAction,
@@ -71,6 +88,10 @@ impl SpecState {
 
     pub(crate) open spec fn is_member(self, id: HostID) -> bool {
         self.host_states.contains_key(id) && self.host_states.index(id).is_live()
+    }
+
+    pub(crate) open spec fn same_membership(self, other: Self) -> bool {
+        forall |id: HostID| #[trigger] self.is_member(id) == other.is_member(id)
     }
 
     spec fn is_best_succ(self, host: HostID, i: int) -> bool {
@@ -214,18 +235,7 @@ impl SpecExecution {
     spec fn valid_step_at(self, t: nat) -> bool {
         let label = (self.actions)(t);
         self.trace(t + 1).next_with_action(self.trace(t), label)
-            && match label {
-                SystemAction::Host { action, received_from, .. } => {
-                    match (action.received_packet(), received_from) {
-                        (Some(packet), Some(origin)) => {
-                            origin < t && (self.actions)(origin).sent_packet() == Some(packet)
-                        },
-                        (None, None) => true,
-                        _ => false,
-                    }
-                },
-                _ => true,
-            }
+            && label.has_valid_origin(t, self.actions)
     }
 
     spec fn is_valid(self) -> bool {

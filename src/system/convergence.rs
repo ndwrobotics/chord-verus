@@ -45,6 +45,50 @@ impl SpecState {
         }
     }
 
+    pub(crate) proof fn skipped_predecessor_is_not_ideal(self, member: HostID, skipped: HostID)
+        requires
+            self.is_member(member), self.is_member(skipped),
+            between(self.host_states.index(member).predecessor(), skipped, member),
+        ensures !self.is_ideal(),
+    {
+    }
+
+    /// The fixed four-member ring has reciprocal neighbors and complete clockwise lists.
+    pub(crate) proof fn four_node_ring_is_ideal(self, a: HostID, b: HostID, c: HostID, d: HostID)
+        requires
+            a.value < b.value < c.value < d.value,
+            forall |id: HostID| #[trigger] self.is_member(id) == (id == a || id == b || id == c || id == d),
+            self.host_states.index(a).successors() == seq![b, c, d],
+            self.host_states.index(b).successors() == seq![c, d, a],
+            self.host_states.index(c).successors() == seq![d, a, b],
+            self.host_states.index(d).successors() == seq![a, b, c],
+            self.host_states.index(a).predecessor() == d,
+            self.host_states.index(b).predecessor() == a,
+            self.host_states.index(c).predecessor() == b,
+            self.host_states.index(d).predecessor() == c,
+        ensures self.is_ideal(),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        assert forall |member: HostID| self.is_member(member) implies {
+            let successors = self.host_states.index(member).successors();
+            successors.len() == R && #[trigger] self.has_correct_neighbors(member)
+                && (forall |s: HostID| #[trigger] successors.contains(s) ==> self.is_member(s))
+                && successors[1..] == self.host_states.index(successors[0]).successors()[..R - 1]
+        } by {
+            let host = self.host_states.index(member);
+            let successors = host.successors();
+            let successor = successors[0];
+            let predecessor = host.predecessor();
+            assert forall |p: HostID| self.is_member(p) implies
+                !(#[trigger] between(member, p, successor)) && !(#[trigger] between(predecessor, p, member)) by {};
+            assert forall |s: HostID| successors.contains(s) implies #[trigger] self.is_member(s) by {
+                let i = choose |i: int| 0 <= i < successors.len() && successors[i] == s;
+                assert(i == 0 || i == 1 || i == 2);
+            };
+            assert(successors[1..] =~= self.host_states.index(successor).successors()[..R - 1]);
+        };
+    }
+
     proof fn ordered_reciprocal_neighbors_are_correct(self, member: HostID)
         requires
             self.one_live_successor(), self.ordered_ring(), self.reciprocal_best_successors(),
@@ -115,18 +159,11 @@ impl SpecExecution {
     }
 
     spec fn dispatches_send(self, dispatch_at: nat, sent_at: nat) -> bool {
-        match (self.actions)(dispatch_at) {
-            SystemAction::Host { action, received_from: Some(origin), .. } =>
-                origin == sent_at && (action is HandlePacket || action.is_discard()),
-            _ => false,
-        }
+        (self.actions)(dispatch_at).dispatches_send(sent_at)
     }
 
     spec fn starts_stabilization(self, id: HostID, at: nat) -> bool {
-        match (self.actions)(at) {
-            SystemAction::Host { id: host, action, .. } => host == id && action is StartStabilize,
-            _ => false,
-        }
+        (self.actions)(at).starts_stabilization(id)
     }
 
     /// Every send whose endpoints stay live from the post-send state onward

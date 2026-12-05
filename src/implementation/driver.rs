@@ -18,6 +18,7 @@ use crate::{hosts::HostAction, system::SpecState};
 
 verus! {
 
+#[derive(Clone, Copy)]
 pub(crate) enum Event {
     Stabilize,
     Deliver { sent_index: usize },
@@ -166,6 +167,17 @@ impl Driver {
         self.history[sent_index]
     }
 
+    pub(super) fn host(&self, id: HostID) -> (result: Option<&HostState>)
+        ensures match result {
+            Some(host) => self.model().host_states.contains_key(id)
+                && host.model() == self.model().host_states.index(id),
+            None => !self.model().host_states.contains_key(id),
+        },
+    {
+        broadcast use Set::lemma_map_by_contains;
+        self.hosts.get(&id.value)
+    }
+
     /// An unhandled trigger must wait for its live recipient to finish its current query.
     pub(super) fn delivery_deferred(&self, packet: Packet) -> bool {
         if let Message::RectifyTrigger { trigger_id } = packet.msg {
@@ -214,6 +226,7 @@ impl Driver {
         ensures
             final(self).valid_provenance(),
             final(self).model().next(old(self).model()),
+            final(self).model().same_membership(old(self).model()),
             old(self).delivery_has_current_reply(event) ==>
                 final(self).model().next_non_join_with_current_replies(old(self).model()),
             final(self).sent_packets().take(old(self).sent_packets().len() as int) == old(self).sent_packets(),
@@ -283,6 +296,7 @@ impl Driver {
             final(self).actions@ == old(self).actions@,
             final(self).send_edges@ == old(self).send_edges@,
             final(self).model().next(old(self).model()),
+            final(self).model().same_membership(old(self).model()),
             final(self).model().next_with_action(old(self).model(), dispatch.1@),
             dispatch.1@.has_valid_origin(old(self).actions@.len(), |t: nat| old(self).actions@[t as int]),
             event.labels(dispatch.0, id, dispatch.1@, old(self).send_origins()),
