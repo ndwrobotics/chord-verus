@@ -1,12 +1,15 @@
 //! In-memory dispatcher for maintenance events.
 
 use super::{is_live_host, CounterExhausted, Delivery, DiscardReason, HostState, Message, Packet};
-use crate::{ring::HostID, system::SystemAction};
+use crate::{ring::HostID, system::{SpecState, SystemAction}};
 use std::collections::HashMap;
 use vstd::prelude::*;
 
 #[cfg(test)]
 mod tests;
+
+mod membership;
+pub(super) mod serial;
 
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -14,7 +17,7 @@ use super::{
     refinement::{model_hosts, model_packet, refines_delivery, refines_step},
 };
 #[cfg(verus_keep_ghost)]
-use crate::{hosts::HostAction, system::SpecState};
+use crate::{hosts::HostAction, system::FiniteExecution};
 
 verus! {
 
@@ -96,6 +99,7 @@ pub(crate) struct Driver {
     history: Vec<Packet>,
     actions: Ghost<Seq<SystemAction>>,
     send_edges: Ghost<Seq<nat>>,
+    states: Ghost<Seq<SpecState>>,
 }
 
 impl Driver {
@@ -105,6 +109,69 @@ impl Driver {
 
     pub(crate) closed spec fn actions(&self) -> Seq<SystemAction> {
         self.actions@
+    }
+
+    pub(crate) closed spec fn state_history(&self) -> Seq<SpecState> {
+        self.states@
+    }
+
+    pub(crate) open spec fn execution(&self) -> FiniteExecution {
+        FiniteExecution { states: self.state_history(), actions: self.actions() }
+    }
+
+    pub(crate) open spec fn extends_execution(&self, before: &Self) -> bool {
+        before.execution().states.len() <= self.execution().states.len()
+            && before.actions().len() <= self.actions().len()
+            && self.execution().states.take(before.execution().states.len() as int) == before.execution().states
+            && self.actions().take(before.actions().len() as int) == before.actions()
+            && self.execution().states.len() == self.actions().len() + 1
+            && self.execution().states.last() == self.model()
+            && (before.execution().is_valid() ==> self.execution().is_valid())
+    }
+
+    pub(in crate::implementation) proof fn chain_execution(&self, middle: Self, prior: Self)
+        requires self.extends_execution(&middle),
+            middle == prior || middle.extends_execution(&prior),
+        ensures self.extends_execution(&prior),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        assert(self.execution().states.take(prior.execution().states.len() as int) =~= prior.execution().states);
+        assert(self.actions().take(prior.actions().len() as int) =~= prior.actions());
+    }
+
+    pub(in crate::implementation) proof fn carry_service(&self, before: Self, end: nat)
+        requires
+            self.extends_execution(&before),
+            before.execution().states.len() == before.actions().len() + 1,
+            end <= self.actions().len(),
+            before.execution().serves_live_sends(0, before.actions().len()),
+            self.execution().serves_live_sends(before.actions().len(), end),
+        ensures self.execution().serves_live_sends(0, end),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        let trace = self.execution();
+        let old_trace = before.execution();
+        assert forall |edge: int| 0 <= edge < end
+            && (#[trigger] trace.actions[edge].sent_packet() matches Some(packet)
+                && trace.states[edge + 1].is_member(packet.dst))
+            implies edge + 1 < trace.actions.len() && trace.actions[edge + 1].dispatches_send(edge as nat) by {
+            if edge < old_trace.actions.len() {
+                assert(trace.actions[edge] == old_trace.actions[edge]);
+                assert(trace.states[edge + 1] == old_trace.states[edge + 1]);
+                assert(edge + 1 < old_trace.actions.len());
+                assert(trace.actions[edge + 1] == old_trace.actions[edge + 1]);
+            }
+        };
+    }
+
+    pub(in crate::implementation) proof fn extends_own_execution(&self)
+        requires self.execution().states.len() == self.actions().len() + 1,
+            self.execution().states.last() == self.model(),
+        ensures self.extends_execution(self),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        assert(self.execution().states.take(self.execution().states.len() as int) =~= self.execution().states);
+        assert(self.actions().take(self.actions().len() as int) =~= self.actions());
     }
 
     pub(crate) closed spec fn send_origins(&self) -> Seq<nat> {
@@ -141,13 +208,17 @@ impl Driver {
             driver.actions().len() == 0,
             driver.sent_packets().len() == 0,
             driver.valid_provenance(),
+            driver.execution().states == seq![driver.model()],
             driver.model() == SpecState::from_parts(model_hosts(hosts@), Set::empty()),
     {
+        let ghost initial = SpecState::from_parts(model_hosts(hosts@), Set::empty());
+        let ghost states = seq![initial];
         let driver = Self {
             hosts,
             history: Vec::new(),
             actions: Ghost(Seq::empty()),
             send_edges: Ghost(Seq::empty()),
+            states: Ghost(states),
         };
         proof {
             let projected = driver.history@.map_values(|packet: Packet| packet.model());
@@ -275,6 +346,14 @@ impl Driver {
         }
     }
 
+    pub(crate) open spec fn duplicate_notification(&self, id: HostID, event: Event) -> bool {
+        event matches Event::Deliver { sent_index } && sent_index < self.sent_packets().len()
+            && (self.sent_packets()[sent_index as int].model().rectify_trigger() matches Some(trigger)
+                && self.sent_packets()[sent_index as int].dst == id
+                && self.model().is_member(id) && self.model().host_states.index(id).id() == id
+                && self.model().host_states.index(id).handled_rectify_trigger(trigger))
+    }
+
     pub(crate) open spec fn completes(
         &self, before: &Self, id: HostID, event: Event, result: Result<Outcome, CounterExhausted>,
     ) -> bool {
@@ -300,7 +379,13 @@ impl Driver {
         requires old(self).valid_provenance(),
         ensures
             final(self).valid_provenance(),
+            final(self).execution().states == old(self).execution().states.push(final(self).model()),
+            old(self).execution().states.last() == old(self).model()
+                && old(self).execution().states.len() == old(self).actions().len() + 1
+                && old(self).delivery_has_current_reply(event) ==> final(self).extends_execution(old(self)),
             final(self).completes(old(self), id, event, result),
+            old(self).duplicate_notification(id, event) ==>
+                matches!(result, Ok(Outcome::Discarded(DiscardReason::DuplicateRectifyTrigger))),
             final(self).model().next(old(self).model()),
             final(self).model().same_membership(old(self).model()),
             old(self).delivery_has_current_reply(event) ==>
@@ -331,9 +416,11 @@ impl Driver {
         let ghost history = self.history@;
         let ghost actions = self.actions@;
         let ghost send_edges = self.send_edges@;
+        let ghost trace = self.execution();
         let (result, Ghost(action)) = self.dispatch(id, event);
         let ghost edge = actions.len();
         self.actions = Ghost(actions.push(action));
+        self.states = Ghost(trace.states.push(self.model()));
         if let Ok(Outcome::Applied { sent_index: Some(_) }) = result {
             self.send_edges = Ghost(send_edges.push(edge));
         }
@@ -341,7 +428,13 @@ impl Driver {
             broadcast use vstd::seq::group_seq_axioms;
             if old(self).delivery_has_current_reply(event) {
                 self.model().label_non_join_with_current_reply(old(self).model(), action);
+                if trace.states.last() == old(self).model() && trace.is_valid() {
+                    let extended = trace.append_transition(self.model(), action);
+                    assert(extended == self.execution());
+                }
             }
+            assert(self.execution().states.take(trace.states.len() as int) =~= trace.states);
+            assert(self.actions().take(trace.actions.len() as int) =~= trace.actions);
             assert forall |index: int| 0 <= index < self.history@.len() implies ({
                 let origin = #[trigger] self.send_edges@[index];
                 origin < self.actions@.len()
@@ -370,8 +463,11 @@ impl Driver {
         requires old(self).valid_provenance(),
         ensures
             final(self).completes(old(self), id, event, dispatch.0),
+            old(self).duplicate_notification(id, event) ==>
+                matches!(dispatch.0, Ok(Outcome::Discarded(DiscardReason::DuplicateRectifyTrigger))),
             final(self).actions@ == old(self).actions@,
             final(self).send_edges@ == old(self).send_edges@,
+            final(self).states@ == old(self).states@,
             final(self).model().next(old(self).model()),
             final(self).model().same_membership(old(self).model()),
             final(self).model().next_with_action(old(self).model(), dispatch.1@),

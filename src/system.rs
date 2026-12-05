@@ -96,6 +96,15 @@ impl SpecState {
         forall |id: HostID| #[trigger] self.is_member(id) == other.is_member(id)
     }
 
+    pub(crate) proof fn chain_same_membership(self, middle: Self, prior: Self)
+        requires self.same_membership(middle), middle.same_membership(prior),
+        ensures self.same_membership(prior),
+    {
+        assert forall |id: HostID| #[trigger] self.is_member(id) == prior.is_member(id) by {
+            assert(self.is_member(id) == middle.is_member(id));
+        };
+    }
+
     spec fn is_best_succ(self, host: HostID, i: int) -> bool {
         let succs: Seq<HostID> = self.host_states.index(host).successors();
         0 <= i < succs.len() && self.is_member(succs[i])

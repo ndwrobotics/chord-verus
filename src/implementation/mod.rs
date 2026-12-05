@@ -106,6 +106,29 @@ fn trigger_key(sender: HostID, trigger_id: u64) -> (key: u128)
 }
 
 impl HostState {
+    /// An unused position starts inactive. Joining supplies its actual pointers.
+    fn inactive(id: HostID) -> (host: Self)
+        ensures host.model().init(), host.model().id() == id,
+    {
+        proof { use_type_invariant(&id); }
+        broadcast use Set::lemma_map_by_contains;
+        let host = Self {
+            is_live: false,
+            id,
+            successors: [id; R],
+            predecessor: id,
+            pending_request: None,
+            next_request_id: 0,
+            handled_rectify_triggers: HashMap::new(),
+        };
+        proof {
+            broadcast use vstd::seq::group_seq_axioms;
+            assert(host.successors@ =~= seq![id, id, id]);
+            host.model().inactive_initial_state_is_registration();
+        }
+        host
+    }
+
     /// Constructs a live host. The runner checks the system-wide bootstrap conditions.
     pub(crate) fn new(id: HostID, successors: [HostID; R], predecessor: HostID) -> (host: Self)
         ensures

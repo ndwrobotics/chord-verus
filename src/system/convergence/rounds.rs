@@ -45,6 +45,10 @@ impl SpecExecution {
             assert forall |id: HostID| #[trigger] after.is_member(id) == before.is_member(id) by {
                 assert(before.is_member(id) == prefix.trace.states[0].is_member(id));
             };
+            if let crate::system::SystemAction::Host { id, action: crate::hosts::HostAction::Join { .. }, .. } = label {
+                assert(!before.is_member(id) && after.is_member(id));
+                assert(false);
+            }
         };
         assert forall |edge: nat| !#[trigger] self.is_join(edge) && !self.is_fail(edge) by {
             assert(self.valid_step_at(edge));

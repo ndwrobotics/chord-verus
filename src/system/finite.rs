@@ -4,7 +4,7 @@ use super::{SpecState, SystemAction};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::ring::HostID;
+use crate::{hosts::HostAction, ring::HostID};
 
 verus! {
 
@@ -14,13 +14,27 @@ pub(crate) ghost struct FiniteExecution {
 }
 
 impl FiniteExecution {
+    /// Each send to a recipient live in its post-state has a next-edge dispatch.
+    pub(crate) open spec fn serves_live_sends(self, start: nat, end: nat) -> bool {
+        forall |edge: int| start <= edge < end
+            && (#[trigger] self.actions[edge].sent_packet() matches Some(packet)
+                && self.states[edge + 1].is_member(packet.dst))
+            ==> edge + 1 < self.actions.len() && self.actions[edge + 1].dispatches_send(edge as nat)
+    }
+
+    pub(crate) open spec fn starts_members_in(self, start: nat, end: nat) -> bool {
+        forall |id: HostID| #[trigger] self.states[start as int].is_member(id) ==>
+            exists |edge: int| start <= edge < end && #[trigger] self.actions[edge].starts_stabilization(id)
+    }
+
     pub(crate) open spec fn valid_edge(self, edge: nat) -> bool {
         let before = self.states[edge as int];
         let after = self.states[(edge + 1) as int];
         let action = self.actions[edge as int];
         after.next_with_action(before, action)
             && action.has_valid_origin(edge, |t: nat| self.actions[t as int])
-            && after.next_non_join_with_current_replies(before)
+            && (action matches SystemAction::Host { action: HostAction::Join { .. }, .. }
+                || after.next_non_join_with_current_replies(before))
     }
 
     pub(crate) open spec fn is_valid(self) -> bool {
@@ -51,16 +65,15 @@ impl FiniteExecution {
             && at < self.actions.len() && #[trigger] self.actions[at].starts_stabilization(id)
     }
 
-    pub(crate) proof fn append(self, after: SpecState, action: SystemAction) -> (trace: Self)
+    pub(crate) proof fn append_transition(self, after: SpecState, action: SystemAction) -> (trace: Self)
         requires
             self.is_valid(),
-            self.membership_is_stable(),
             after.next_with_action(self.states.last(), action),
-            after.next_non_join_with_current_replies(self.states.last()),
-            after.same_membership(self.states.last()),
+            !(action matches SystemAction::Host { action: HostAction::Join { .. }, .. })
+                ==> after.next_non_join_with_current_replies(self.states.last()),
             action.has_valid_origin(self.actions.len(), |t: nat| self.actions[t as int]),
         ensures
-            trace.is_valid(), trace.membership_is_stable(),
+            trace.is_valid(),
             trace.states == self.states.push(after), trace.actions == self.actions.push(action),
     {
         broadcast use vstd::seq::group_seq_axioms;
@@ -75,6 +88,23 @@ impl FiniteExecution {
                 assert(self.actions[origin as int] == trace.actions[origin as int]);
             }
         };
+        trace
+    }
+
+    pub(crate) proof fn append(self, after: SpecState, action: SystemAction) -> (trace: Self)
+        requires
+            self.is_valid(),
+            self.membership_is_stable(),
+            after.next_with_action(self.states.last(), action),
+            after.next_non_join_with_current_replies(self.states.last()),
+            after.same_membership(self.states.last()),
+            action.has_valid_origin(self.actions.len(), |t: nat| self.actions[t as int]),
+        ensures
+            trace.is_valid(), trace.membership_is_stable(),
+            trace.states == self.states.push(after), trace.actions == self.actions.push(action),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        let trace = self.append_transition(after, action);
         assert forall |t: int| 0 <= t < trace.states.len() implies
             #[trigger] trace.states[t].same_membership(trace.states[0]) by {
             if t == self.states.len() {

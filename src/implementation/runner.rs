@@ -18,6 +18,7 @@ use crate::{
 
 mod recovery;
 mod progress;
+pub(super) mod membership;
 
 verus! {
 
@@ -48,6 +49,10 @@ pub(crate) struct Runner {
 }
 
 impl Runner {
+    pub(crate) closed spec fn execution(&self) -> crate::system::FiniteExecution {
+        self.driver.execution()
+    }
+
     pub(crate) closed spec fn model(&self) -> SpecState {
         self.driver.model()
     }
@@ -116,6 +121,7 @@ impl Runner {
         requires forall |i: int| 0 <= i < BOOTSTRAP_SIZE ==> (#[trigger] predecessors@[i]).well_formed(),
         ensures
             runner.model().init(), runner.actions().len() == 0, runner.valid(),
+            runner.execution().states == seq![runner.model()],
             Self::has_bootstrap_members(runner.model()),
             runner.round_boundary(), runner.round_capacity(1),
             forall |rounds: nat| rounds * progress::MAX_ROUND_STEPS <= u64::MAX ==>

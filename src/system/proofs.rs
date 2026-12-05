@@ -1,6 +1,6 @@
 use super::{SpecState, SystemAction};
 use crate::{
-    hosts::{HostAction, Packet},
+    hosts::{HostAction, Packet, R},
     ring::{between, HostID},
 };
 use vstd::prelude::*;
@@ -17,6 +17,103 @@ proof fn bootstrap_initializes_request_state(state: SpecState, id: HostID)
 }
 
 impl SpecState {
+    pub(crate) proof fn initial_members_are_idle(self)
+        requires self.init(),
+        ensures forall |id: HostID| #[trigger] self.is_member(id) ==> self.host_states.index(id).pending_request.is_none(),
+    {}
+
+    pub(crate) proof fn membership_members_are_idle(self, prior: Self, label: SystemAction)
+        requires
+            self.next_with_action(prior, label),
+            label is Register || (label matches SystemAction::Host { action, .. } && (action is Join || action is Fail)),
+            forall |id: HostID| #[trigger] prior.is_member(id) ==> prior.host_states.index(id).pending_request.is_none(),
+        ensures forall |id: HostID| #[trigger] self.is_member(id) ==> self.host_states.index(id).pending_request.is_none(),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        assert forall |member: HostID| #[trigger] self.is_member(member) implies
+            self.host_states.index(member).pending_request.is_none() by {
+            match label {
+                SystemAction::Register { id } => {
+                    self.host_states.index(id).registration_is_inactive();
+                    assert(member != id);
+                    assert(prior.is_member(member));
+                },
+                SystemAction::Host { id, action, sent, .. } => {
+                    if member == id {
+                        assert(action is Join);
+                        assert(self.host_states.index(id).step_with_action(
+                            &prior.host_states.index(id), prior.host_states, action, sent,
+                        ));
+                    } else {
+                        assert(prior.is_member(member));
+                    }
+                },
+                _ => {},
+            };
+        };
+    }
+    pub(crate) proof fn label_registration(self, id: HostID, next: crate::hosts::HostState)
+        requires !self.host_states.contains_key(id), next.id() == id, next.init(),
+        ensures ({
+            let after = Self::from_parts(self.host_states.insert(id, next), self.network);
+            after.next_with_action(self, SystemAction::Register { id })
+                && after.next_non_join_with_current_replies(self)
+        }),
+    {
+        let after = Self::from_parts(self.host_states.insert(id, next), self.network);
+        after.label_non_join_with_current_reply(self, SystemAction::Register { id });
+    }
+
+    /// Lift a membership update once the local transition and system guard hold.
+    pub(crate) proof fn label_membership_update(
+        self, id: HostID, next: crate::hosts::HostState, label: SystemAction,
+    )
+        requires
+            label matches SystemAction::Host { id: actor, action, sent: None, received_from: None }
+                && actor == id && (action is Join || action is Fail)
+                && next.step_with_action(&self.host_states.index(id), self.host_states, action, None),
+            self.host_states.contains_key(id), next.id() == id,
+            self.is_member(id) && !next.is_live() ==> self.failure_guard(id),
+        ensures ({
+            let after = Self::from_parts(self.host_states.insert(id, next), self.network);
+            after.next_with_action(self, label)
+                && (!(label matches SystemAction::Host { action: HostAction::Join { .. }, .. })
+                    ==> after.next_non_join_with_current_replies(self))
+        }),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::set::lemma_set_filter;
+        let after = Self::from_parts(self.host_states.insert(id, next), self.network);
+        if self.is_member(id) && !next.is_live() {
+            assert forall |member: HostID| #[trigger] after.is_member(member)
+                implies after.has_live_successor(member) by {
+                assert(self.has_live_successor_excluding(member, id));
+                let successors = self.host_states.index(member).successors();
+                let witness = choose |s: HostID| successors.contains(s) && s != id && self.is_member(s);
+                assert(after.is_member(witness));
+            };
+            let witnesses = choose |w: Set<HostID>| w.len() >= R + 1
+                && (forall |p: HostID| #[trigger] w.contains(p) ==> self.is_principal_excluding(p, id));
+            assert forall |p: HostID| #[trigger] witnesses.contains(p)
+                implies after.principals().contains(p) by {
+                assert(after.is_member(p));
+                assert forall |member: HostID| #[trigger] after.is_member(member) implies ({
+                    let list = after.extended_successor_list(member);
+                    forall |i: int| 0 <= i && i + 1 < list.len() ==> !#[trigger] between(list[i], p, list[i + 1])
+                }) by {
+                    assert(member != id && self.is_member(member));
+                    assert(self.list_does_not_skip(member, p, id));
+                    assert(after.extended_successor_list(member) == self.extended_successor_list(member));
+                };
+            };
+            vstd::set_lib::lemma_len_subset(witnesses, after.principals());
+        }
+        assert(after.next_with_action(self, label));
+        if label matches SystemAction::Host { action: HostAction::Fail, .. } {
+            after.label_non_join_with_current_reply(self, label);
+        }
+    }
+
     /// Four live nodes with clockwise successor lists form a valid bootstrap ring.
     pub(crate) proof fn init_four_node_ring(self, a: HostID, b: HostID, c: HostID, d: HostID)
         requires

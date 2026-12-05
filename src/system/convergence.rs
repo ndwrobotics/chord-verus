@@ -4,6 +4,7 @@ mod rectification;
 mod neighbors;
 mod successor_lists;
 mod rounds;
+mod membership;
 
 use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
@@ -200,12 +201,7 @@ impl SpecExecution {
         forall |t: nat| {
             let before = self.trace(t);
             let after = self.trace(t + 1);
-            if #[trigger] self.is_join(t) {
-                before.invariant() && before.live_hosts_well_formed()
-                    ==> after.invariant() && after.live_hosts_well_formed()
-            } else {
-                after.next_non_join_with_current_replies(before)
-            }
+            !#[trigger] self.is_join(t) ==> after.next_non_join_with_current_replies(before)
         }
     }
 
@@ -517,8 +513,7 @@ impl SpecExecution {
         }
     }
 
-    // In any valid execution trace, Zave's invariant always holds, subject to
-    // the assumptions documented in invariant_preservation_assumptions.
+    // Carry the invariant and the initialization/registration guarantee on host keys.
     proof fn invariant_holds_at(self, t: nat)
         requires
             self.is_valid(),
@@ -526,14 +521,53 @@ impl SpecExecution {
         ensures
             self.trace(t).invariant(),
             self.trace(t).live_hosts_well_formed(),
+            forall |id: HostID| #[trigger] self.trace(t).host_states.contains_key(id) ==> id.well_formed(),
         decreases t,
     {
         if t == 0 {
             self.trace(0).init_establishes_invariant();
+            assert forall |id: HostID| #[trigger] self.trace(0).host_states.contains_key(id)
+                implies id.well_formed() by {
+                self.trace(0).host_states.index(id).valid_id_and_successors();
+            };
         } else {
             let prev = (t - 1) as nat;
             self.invariant_holds_at(prev);
-            if !self.is_join(prev) {
+            assert(self.valid_step_at(prev));
+            let before = self.trace(prev);
+            let after = self.trace(t);
+            let label = (self.actions)(prev);
+            broadcast use vstd::map::group_map_lemmas;
+            assert forall |id: HostID| #[trigger] after.host_states.contains_key(id)
+                implies id.well_formed() by {
+                if !before.host_states.contains_key(id) {
+                    assert(label == SystemAction::Register { id });
+                    after.host_states.index(id).registration_is_inactive();
+                    after.host_states.index(id).valid_id_and_successors();
+                }
+            };
+            if self.is_join(prev) {
+                let joined = choose |id: HostID| !before.is_member(id) && #[trigger] after.is_member(id);
+                match label {
+                    SystemAction::Host { id, action, sent, .. } => {
+                        assert(joined == id);
+                        assert(after.host_states.index(id).step_with_action(
+                            &before.host_states.index(id), before.host_states, action, sent,
+                        ));
+                        match action {
+                            HostAction::Join { .. } => {},
+                            _ => assert(false),
+                        }
+                    },
+                    SystemAction::Register { id } => {
+                        assert(joined == id);
+                        after.host_states.index(id).registration_is_inactive();
+                    },
+                    SystemAction::Stutter => assert(false),
+                }
+                assert(label matches SystemAction::Host { action: HostAction::Join { .. }, .. });
+                after.join_preserves_invariant(before, label);
+            } else {
                 self.trace(t).non_join_step_preserves_invariant(self.trace(prev));
             }
         }

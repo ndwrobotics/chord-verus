@@ -6,6 +6,45 @@ use crate::{
 use std::collections::HashMap;
 
 #[test]
+fn failure_rejects_leaving_a_survivor_without_a_live_successor() {
+    let hosts = [
+        (0, [1, 2, 10], 40),
+        (10, [20, 30, 40], 0),
+        (20, [30, 40, 0], 10),
+        (30, [40, 0, 10], 20),
+        (40, [0, 10, 20], 30),
+    ]
+    .into_iter()
+    .map(|(id, successors, predecessor)| {
+        (
+            id,
+            HostState::new(HostID::new(id), successors.map(HostID::new), HostID::new(predecessor)),
+        )
+    })
+    .collect();
+    let mut driver = Driver::new(hosts);
+    // Four principals would remain, but node 0 would have no live successor.
+    assert!(!driver.fail(HostID::new(10)));
+    assert!(driver.host(HostID::new(10)).unwrap().is_live);
+    assert!(driver.history.is_empty());
+}
+
+#[test]
+fn round_counter_preflight_checks_the_exact_budget_boundary() {
+    let hosts = (0..4).map(|id| {
+        let successors = [1, 2, 3].map(|offset| HostID::new((id + offset) % 4));
+        (id, HostState::new(HostID::new(id), successors, HostID::new((id + 3) % 4)))
+    }).collect();
+    let mut driver = Driver::new(hosts);
+    let keys = driver.registered_keys();
+    let limit = u64::MAX - (keys.len() * super::serial::TURN_BUDGET) as u64;
+    driver.hosts.get_mut(&0).unwrap().next_request_id = limit;
+    assert!(driver.can_complete_round(&keys));
+    driver.hosts.get_mut(&0).unwrap().next_request_id = limit + 1;
+    assert!(!driver.can_complete_round(&keys));
+}
+
+#[test]
 fn driver_delivers_only_packets_in_history() {
     let owner = HostID::new(10);
     let successor = HostID::new(20);

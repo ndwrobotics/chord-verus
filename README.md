@@ -66,6 +66,13 @@ A Verus model of Chord ring maintenance, written in Rust.
   ideal. Verus checks the successful trace for valid steps, stable membership,
   dispatch of every send, and a successful stabilization start for each host
   in each round.
+- The [membership-aware runner](src/implementation/runner/membership.rs)
+  handles registration, join, and guarded failure between serial rounds.
+  The [join proof](src/system/preservation.rs) discharges join preservation
+  in the convergence theorem. Rounds supply next-edge dispatch for sends
+  to live recipients and a stabilization start for each live member.
+  Compatible prefixes with completed rounds arbitrarily late supply fairness
+  for the [convergence proof after membership stabilizes](src/system/convergence/membership.rs).
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

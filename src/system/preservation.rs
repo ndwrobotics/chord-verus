@@ -1,6 +1,6 @@
 use super::{SpecState, SystemAction};
 use crate::{
-    hosts::{Packet, R},
+    hosts::{HostAction, Packet, R},
     ring::{between, clockwise_order, consecutive_positions_skip_none, HostID},
 };
 use vstd::{prelude::*, set_lib::lemma_len_subset};
@@ -8,6 +8,52 @@ use vstd::{prelude::*, set_lib::lemma_len_subset};
 verus! {
 
 impl SpecState {
+    pub(crate) closed spec fn maintenance_safe(self) -> bool {
+        self.invariant() && self.live_hosts_well_formed()
+    }
+
+    pub(crate) proof fn maintenance_preserves_safety(self, before: Self)
+        requires before.maintenance_safe(), self.next_non_join_with_current_replies(before),
+        ensures self.maintenance_safe(),
+    {
+        self.non_join_step_preserves_invariant(before);
+    }
+
+    pub(crate) proof fn initial_maintenance_is_safe(self)
+        requires self.init(),
+        ensures self.maintenance_safe(),
+    {
+        self.init_establishes_invariant();
+    }
+
+    pub(crate) proof fn maintenance_has_member(self) -> (member: HostID)
+        requires self.maintenance_safe(),
+        ensures self.is_member(member),
+    {
+        self.principal_outside(Set::empty())
+    }
+
+    pub(crate) proof fn join_preserves_maintenance_safety(self, before: Self, label: SystemAction)
+        requires
+            before.maintenance_safe(), self.next_with_action(before, label),
+            label matches SystemAction::Host { id, action: HostAction::Join { .. }, .. } && id.well_formed(),
+        ensures self.maintenance_safe(),
+    {
+        self.join_preserves_invariant(before, label);
+    }
+
+    pub(crate) proof fn maintenance_member(self, id: HostID)
+        requires self.maintenance_safe(), self.is_member(id),
+        ensures
+            self.host_states.index(id).id() == id, id.well_formed(),
+            self.host_states.index(id).successors().len() == R,
+            exists |i: int| 0 <= i < R && #[trigger] self.is_member(self.host_states.index(id).successors()[i]),
+    {
+        let successors = self.host_states.index(id).successors();
+        let peer = choose |peer: HostID| #[trigger] successors.contains(peer) && self.is_member(peer);
+        successors.lemma_contains_to_index(peer);
+    }
+
     spec fn live_host_well_formed(self, id: HostID) -> bool {
         let host = self.host_states.index(id);
         let successors = host.successors();
@@ -189,7 +235,7 @@ impl SpecState {
             SystemAction::Stutter => return,
             SystemAction::Register { id } => {
                 self.host_states.index(id).registration_is_inactive();
-                self.preserve_invariant_with_same_members(prev, id);
+                self.preserve_invariant_with_added_member_or_updated_list(prev, id);
                 return;
             },
             SystemAction::Host { id, action, sent, .. } => (id, action, sent),
@@ -226,28 +272,75 @@ impl SpecState {
                     }
                 }
             }
-            self.preserve_invariant_with_same_members(prev, id);
+            self.preserve_invariant_with_added_member_or_updated_list(prev, id);
         }
+    }
+
+    pub(super) proof fn join_preserves_invariant(self, prev: Self, label: SystemAction)
+        requires
+            prev.invariant(), prev.live_hosts_well_formed(),
+            self.next_with_action(prev, label),
+            label matches SystemAction::Host { id, action: HostAction::Join { .. }, .. }
+                && id.well_formed(),
+        ensures self.invariant(), self.live_hosts_well_formed(),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::seq::group_seq_axioms;
+        let (id, contact) = match label {
+            SystemAction::Host { id, action: HostAction::Join { contact }, .. } => (id, contact),
+            _ => { assert(false); return; },
+        };
+        let successors = prev.host_states.index(contact).successors();
+        assert(self.is_member(id) && !prev.is_member(id) && prev.is_member(contact));
+        assert(prev.live_host_well_formed(contact));
+        assert(self.host_states.index(id).successors() == successors);
+        assert(self.host_states.index(id).pending_request.is_none());
+        self.host_states.index(id).idle_has_closer_pending_stabilization();
+        assert(successors.len() == R);
+        assert forall |i: int| 0 <= i < successors.len()
+            implies (#[trigger] successors[i]).well_formed() by {};
+        assert(self.live_host_well_formed(id));
+        let witness = choose |successor: HostID| #[trigger] successors.contains(successor) && prev.is_member(successor);
+        assert(self.is_member(witness));
+        assert(self.has_live_successor(id));
+        let extended = self.extended_successor_list(id);
+        let copied = prev.extended_successor_list(contact);
+        assert forall |principal: HostID, i: int|
+            prev.is_principal(principal) && 0 <= i && i + 1 < extended.len()
+            implies !(#[trigger] between(extended[i], principal, extended[i + 1])) by {
+            prev.principal_not_skipped(contact, principal, i);
+            if i == 0 {
+                assert(between(contact, id, successors[0]));
+                assert(!between(contact, principal, successors[0]));
+            } else {
+                assert(extended[i] == copied[i]);
+            }
+            assert(extended[i + 1] == copied[i + 1]);
+        };
+        self.preserve_invariant_with_added_member_or_updated_list(prev, id);
     }
 
     /// Transfer the old principals and live-successor witnesses after changing
     /// at most one member's list.
-    proof fn preserve_invariant_with_same_members(self, prev: Self, changed: HostID)
+    proof fn preserve_invariant_with_added_member_or_updated_list(self, prev: Self, changed: HostID)
         requires
             prev.invariant(),
             prev.live_hosts_well_formed(),
-            forall |id: HostID| #[trigger] self.is_member(id) == prev.is_member(id),
+            forall |id: HostID| #[trigger] prev.is_member(id) ==> self.is_member(id),
+            forall |id: HostID| id != changed && #[trigger] self.is_member(id) ==> prev.is_member(id),
             forall |id: HostID| id != changed && #[trigger] self.is_member(id)
                 ==> self.host_states.index(id) == prev.host_states.index(id),
             self.is_member(changed) ==> self.live_host_well_formed(changed),
             self.is_member(changed)
-                && self.host_states.index(changed).successors() != prev.host_states.index(changed).successors()
+                && (!prev.is_member(changed)
+                    || self.host_states.index(changed).successors() != prev.host_states.index(changed).successors())
                 ==> self.has_live_successor(changed) && self.preserves_principals_in_list(prev, changed),
         ensures self.invariant(), self.live_hosts_well_formed(),
     {
         assert forall |id: HostID| #[trigger] self.is_member(id)
             implies self.has_live_successor(id) by {
-            if id != changed || self.host_states.index(id).successors() == prev.host_states.index(id).successors() {
+            if id != changed || (prev.is_member(id)
+                && self.host_states.index(id).successors() == prev.host_states.index(id).successors()) {
                 let successors = prev.host_states.index(id).successors();
                 let witness = choose |s: HostID| successors.contains(s) && prev.is_member(s);
                 assert(self.is_member(witness));
@@ -265,11 +358,13 @@ impl SpecState {
     proof fn preserve_principal_count(self, prev: Self, changed: HostID)
         requires
             prev.sufficient_principals(),
-            forall |id: HostID| #[trigger] self.is_member(id) == prev.is_member(id),
+            forall |id: HostID| #[trigger] prev.is_member(id) ==> self.is_member(id),
+            forall |id: HostID| id != changed && #[trigger] self.is_member(id) ==> prev.is_member(id),
             forall |id: HostID| id != changed && #[trigger] self.is_member(id)
                 ==> self.host_states.index(id) == prev.host_states.index(id),
             self.is_member(changed)
-                && self.host_states.index(changed).successors() != prev.host_states.index(changed).successors()
+                && (!prev.is_member(changed)
+                    || self.host_states.index(changed).successors() != prev.host_states.index(changed).successors())
                 ==> self.preserves_principals_in_list(prev, changed),
         ensures self.sufficient_principals(),
     {
@@ -287,11 +382,12 @@ impl SpecState {
         requires
             prev.is_principal(principal),
             self.is_member(principal),
-            forall |id: HostID| #[trigger] self.is_member(id) ==> prev.is_member(id),
+            forall |id: HostID| id != changed && #[trigger] self.is_member(id) ==> prev.is_member(id),
             forall |id: HostID| id != changed && #[trigger] self.is_member(id)
                 ==> self.host_states.index(id) == prev.host_states.index(id),
             self.is_member(changed)
-                && self.host_states.index(changed).successors() != prev.host_states.index(changed).successors()
+                && (!prev.is_member(changed)
+                    || self.host_states.index(changed).successors() != prev.host_states.index(changed).successors())
                 ==> self.preserves_principals_in_list(prev, changed),
         ensures self.is_principal(principal),
     {
@@ -303,7 +399,8 @@ impl SpecState {
             let extended = self.extended_successor_list(id);
             assert forall |i: int| 0 <= i && i + 1 < extended.len()
                 implies !(#[trigger] between(extended[i], principal, extended[i + 1])) by {
-                if id != changed || self.host_states.index(id).successors() == prev.host_states.index(id).successors() {
+                if id != changed || (prev.is_member(id)
+                && self.host_states.index(id).successors() == prev.host_states.index(id).successors()) {
                     assert(self.extended_successor_list(id) == prev.extended_successor_list(id));
                     prev.principal_not_skipped(id, principal, i);
                 }

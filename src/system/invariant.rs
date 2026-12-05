@@ -9,7 +9,30 @@ use vstd::set_lib::lemma_len_subset;
 verus! {
 
 impl SpecState {
-    pub(super) open spec fn extended_successor_list(self, member: HostID) -> Seq<HostID> {
+    pub(crate) open spec fn has_live_successor_excluding(self, member: HostID, removed: HostID) -> bool {
+        let successors = self.host_states.index(member).successors();
+        member != removed && self.is_member(member) ==>
+            exists |s: HostID| #[trigger] successors.contains(s) && s != removed && self.is_member(s)
+    }
+
+    pub(crate) open spec fn list_does_not_skip(self, member: HostID, candidate: HostID, removed: HostID) -> bool {
+        let list = self.extended_successor_list(member);
+        member != removed && self.is_member(member) ==>
+            forall |i: int| 0 <= i && i + 1 < list.len() ==> !#[trigger] between(list[i], candidate, list[i + 1])
+    }
+
+    pub(crate) open spec fn is_principal_excluding(self, candidate: HostID, removed: HostID) -> bool {
+        candidate != removed && self.is_member(candidate) && forall |member: HostID|
+            #[trigger] self.list_does_not_skip(member, candidate, removed)
+    }
+
+    pub(crate) open spec fn failure_guard(self, removed: HostID) -> bool {
+        (forall |id: HostID| #[trigger] self.has_live_successor_excluding(id, removed))
+            && exists |witnesses: Set<HostID>| witnesses.len() >= R + 1
+                && (forall |id: HostID| #[trigger] witnesses.contains(id) ==> self.is_principal_excluding(id, removed))
+    }
+
+    pub(crate) open spec fn extended_successor_list(self, member: HostID) -> Seq<HostID> {
         seq![member] + self.host_states.index(member).successors()
     }
 

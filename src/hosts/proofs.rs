@@ -5,6 +5,16 @@ use vstd::prelude::*;
 verus! {
 
 impl HostState {
+    pub(crate) proof fn idle_has_closer_pending_stabilization(&self)
+        requires self.pending_request.is_none(),
+        ensures self.pending_stabilization_is_closer(),
+    {}
+
+    pub(crate) proof fn inactive_initial_state_is_registration(&self)
+        requires !self.is_live(), self.has_initial_request_state(), self.has_valid_positions(),
+        ensures self.init(),
+    {}
+
     pub(crate) proof fn start_stabilization_requests_first_successor(
         &self, prev: &Self, hosts: Map<HostID, HostState>, sent: Option<Packet>,
     )
@@ -269,6 +279,7 @@ impl HostState {
     pub(crate) proof fn registration_is_inactive(&self)
         requires self.init(),
         ensures !self.is_live(), self.pending_stabilization_is_closer(), self.pending_rectify_candidate().is_none(),
+            self.has_valid_positions(),
     {
     }
 
