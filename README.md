@@ -25,11 +25,11 @@ A Verus model of Chord ring maintenance, written in Rust.
   `OrderedSuccessorLists` for fixed-length lists, and implies `AtLeastOneRing`,
   `AtMostOneRing`, `OrderedRing`, and `ConnectedAppendages`.
   [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
-- Verus checks initialization from `SpecState::init` and preservation for
-  non-join steps when list-changing stabilization replies carry the current
-  successor list of a live peer. Preservation for joins and unrestricted
-  stabilization replies remains open. [Preservation proof](src/system/preservation.rs) ·
-  [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
+- Verus checks initialization from `SpecState::init`, join preservation for
+  valid labeled traces, and non-join preservation when list-changing
+  stabilization replies carry the current successor list of a live peer.
+  Preservation for unrestricted stabilization replies remains open.
+  [Preservation proof](src/system/preservation.rs) · [Proof obligations](TODO.md)
 - Verus checks that each rectify trigger is handled at most once and that,
   after membership stabilizes, eventually every predecessor installed by
   rectification is live. [Rectification proof](src/system/convergence/rectification.rs)
@@ -38,6 +38,28 @@ A Verus model of Chord ring maintenance, written in Rust.
   assumptions. The proof establishes live first successors, correct first
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
+- `synchronous_protocol_convergence` derives those fairness and preservation
+  premises from a valid trace scheduled in logical ticks. It proves that the
+  ring eventually reaches and stays in an ideal state once membership stops
+  changing. The guarantee is for modeled logical traces. Packet and
+  stabilization deadlines and the additional responder isolation apply from
+  initialization, including before membership stabilizes. Other hosts may act
+  between a stabilization reply's send and handling. A checked example handles
+  a reply two ticks after its send, with an unrelated stabilization start in
+  between.
+  A corollary derives stable membership once membership losses cease, using
+  the finite identifier space to bound later joins. [Timed model and proof](src/system/convergence/synchronous.rs) ·
+  [Trace example](src/system/convergence/synchronous/example.rs) ·
+  [Membership corollary](src/system/convergence/synchronous/membership.rs) ·
+  [Scheduler assumptions](ASSUMPTIONS.md#synchronous-network-and-scheduler)
+- The in-memory Driver regression checks a finite schedule of eight maintenance
+  rounds. It starts with an incorrect predecessor and checks repair, failure
+  and rejoin, and maintenance after repair. It observes a two-tick maximum
+  dispatch delay, checks 28-tick stabilization windows for the initial
+  four-member rounds, and checks 48-tick windows across the full run for
+  members that stay live in each window. Run it with
+  `cargo test driver_meets_logical_deadlines_through_repair_and_rejoin`.
+  [Driver regression](src/implementation/driver/tests.rs)
 - Verus checks that the driver's bounded first-successor walk resolves a key to
   its unique live owner from any live start on an ideal ring.
   [Ownership specification](src/system/routing.rs) · [Driver lookup](src/implementation/driver/routing.rs)
@@ -50,8 +72,8 @@ A Verus model of Chord ring maintenance, written in Rust.
   reaches an exact key in 6 hops where successor lookup takes 111.
   [Finger cache and lookup](src/implementation/driver/routing/fingers.rs) ·
   [Chord routing algorithm](https://pdos.csail.mit.edu/archive/6.824-2012/papers/stoica-chord.pdf)
-- [`src/implementation/`](src/implementation/) is a scaffold for the executable
-  protocol and its refinement proofs.
+- The [in-memory driver](src/implementation/driver.rs) executes the original
+  protocol transitions and checks each step against the action-labeled spec.
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

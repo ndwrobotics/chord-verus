@@ -13,12 +13,6 @@
   invariant-satisfying state. Reachability of that state from initialization
   is a separate obligation.
   [Preservation proof](src/system/preservation.rs) · [Reply handling](src/hosts.rs)
-- [ ] Prove join-step preservation for a valid `SpecExecution`. If a step adds
-  a live member and its pre-state satisfies Zave's invariant and
-  `live_hosts_well_formed()`, prove that both facts hold in the post-state.
-  Use the proof to discharge the join case of
-  `SpecExecution::invariant_preservation_assumptions`.
-  [Convergence specification](src/system/convergence.rs)
 - [ ] Explore keeping only the highest accepted `RectifyTrigger` ID per sender
   in `HostState`. Preserve the recorded IDs across failure and rejoin. A lower
   ID would be discarded even on its first delivery if a higher ID arrived

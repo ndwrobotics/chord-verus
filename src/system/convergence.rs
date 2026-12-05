@@ -3,6 +3,7 @@
 mod rectification;
 mod neighbors;
 mod successor_lists;
+mod synchronous;
 
 use super::{SpecExecution, SpecState, SystemAction};
 use crate::{

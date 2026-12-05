@@ -274,3 +274,150 @@ fn lookup_from_every_member_on_a_non_bootstrap_ring() {
         assert!(router.lookup(start, key).is_none());
     }
 }
+
+#[test]
+fn driver_meets_logical_deadlines_through_repair_and_rejoin() {
+    const MAX_DELAY: usize = 2;
+    const BOOTSTRAP_PERIOD: usize = 28;
+    const STABILIZATION_PERIOD: usize = 48;
+    const BOOTSTRAP_ROUNDS: usize = 3;
+
+    fn apply(driver: &mut Driver, actor: HostID, event: Event) -> Option<usize> {
+        match driver.step(actor, event).unwrap() {
+            Outcome::Applied { sent_index } => sent_index,
+            outcome => panic!("unexpected outcome for node {}: {outcome:?}", actor.value),
+        }
+    }
+
+    let original = [0, 10, 20, 30].map(HostID::new);
+    let expanded = [0, 5, 10, 20, 30].map(HostID::new);
+    let joining = expanded[1];
+    let mut driver = Driver::new(
+        original
+            .iter()
+            .enumerate()
+            .map(|(i, &owner)| {
+                let successors = [1, 2, 3].map(|offset| original[(i + offset) % original.len()]);
+                // The valid bootstrap lists leave node 10's predecessor to be repaired.
+                let predecessor = if i == 1 { owner } else { original[(i + 3) % 4] };
+                (owner.value, HostState::new(owner, successors, predecessor))
+            })
+            .collect(),
+    );
+    assert_eq!(driver.hosts[&10].predecessor.value, 10);
+
+    let mut tick = 0;
+    let mut starts = Vec::new();
+    let mut dispatched = 0;
+    let mut longest_delay = 0;
+    let bootstrap_end = BOOTSTRAP_ROUNDS * BOOTSTRAP_PERIOD;
+    let mut rejoined_at = 0;
+
+    // Repeat serial stabilization turns. Each send is dispatched by its real
+    // history index, with an intervening stutter for stabilization replies.
+    for round in 0..8 {
+        if round == BOOTSTRAP_ROUNDS {
+            assert_eq!(tick, bootstrap_end);
+            let contact = original[0];
+            for (event, live) in [
+                (Event::Register, false),
+                (Event::Join { contact }, true),
+                (Event::Fail, false),
+                (Event::Join { contact }, true),
+            ] {
+                assert_eq!(apply(&mut driver, joining, event), None);
+                assert_eq!(driver.hosts[&joining.value].is_live, live);
+                tick += 1;
+            }
+            rejoined_at = tick;
+        }
+        let members: &[HostID] = if round < BOOTSTRAP_ROUNDS {
+            &original
+        } else {
+            &expanded
+        };
+        for &owner in members {
+            let start = tick;
+            let first = apply(&mut driver, owner, Event::Stabilize)
+                .expect("stabilization must send a query");
+            starts.push((owner.value, tick));
+            let mut sent = Some(first);
+            let mut sent_at = tick;
+            tick += 1;
+
+            while let Some(index) = sent {
+                assert_eq!(index, dispatched);
+                assert!(
+                    tick - start < STABILIZATION_PERIOD,
+                    "stabilization turn exceeded the period"
+                );
+                let packet = &driver.history[index];
+                let recipient = packet.dst;
+                if matches!(
+                    packet.msg,
+                    Message::StabilizeFromSuccessorReply { .. }
+                        | Message::StabilizeFromPredecessorReply { .. }
+                ) {
+                    let event = Event::Deliver {
+                        sent_index: usize::MAX,
+                    };
+                    assert!(matches!(
+                        driver.step(owner, event).unwrap(),
+                        Outcome::Ignored
+                    ));
+                    tick += 1;
+                }
+                sent = apply(&mut driver, recipient, Event::Deliver { sent_index: index });
+                let delay = tick - sent_at;
+                assert!(
+                    (1..=MAX_DELAY).contains(&delay),
+                    "dispatch {index} took {delay} ticks"
+                );
+                longest_delay = longest_delay.max(delay);
+                dispatched += 1;
+                sent_at = tick;
+                tick += 1;
+            }
+            assert_eq!(dispatched, driver.history.len());
+        }
+
+        // The initial predecessor repair fits in one round. Allow successor
+        // lists to propagate after rejoin, then check continued maintenance.
+        if round < BOOTSTRAP_ROUNDS || round >= BOOTSTRAP_ROUNDS + 2 {
+            let n = members.len();
+            for (i, owner) in members.iter().enumerate() {
+                let host = &driver.hosts[&owner.value];
+                assert!(host.is_live && host.pending_request.is_none());
+                assert_eq!(
+                    host.predecessor.value,
+                    members[(i + n - 1) % n].value,
+                    "round {round}"
+                );
+                assert_eq!(
+                    host.successors.map(|id| id.value),
+                    [1, 2, 3].map(|offset| members[(i + offset) % n].value),
+                    "round {round}"
+                );
+            }
+        }
+    }
+    assert_eq!(longest_delay, MAX_DELAY);
+
+    // Check every full window in the observed prefix, including windows
+    // crossing the membership changes for hosts that stayed live.
+    for (period, end, members) in [
+        (BOOTSTRAP_PERIOD, bootstrap_end, original.as_slice()),
+        (STABILIZATION_PERIOD, tick, expanded.as_slice()),
+    ] {
+        for start in 0..=end - period {
+            for owner in members {
+                // Before rejoin, node 5 was live for only one pre-state.
+                if owner.value == joining.value && start < rejoined_at {
+                    continue;
+                }
+                assert!(starts.iter().any(|&(id, at)| id == owner.value && (start..start + period).contains(&at)),
+                    "node {} missed stabilization in the {period}-tick window at {start}", owner.value);
+            }
+        }
+    }
+}

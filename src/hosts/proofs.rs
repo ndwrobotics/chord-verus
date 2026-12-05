@@ -150,6 +150,26 @@ impl HostState {
     {
     }
 
+    pub(crate) proof fn successor_response_has_snapshot(
+        &self, requester: HostID, request_id: nat, reply: Packet,
+    )
+        requires self.stabilize_from_successor_response(requester, self.id(), request_id) == Some(reply),
+        ensures reply.stabilization_reply() == Some((self.id(), self.successors())),
+    {
+    }
+
+    /// A stabilization response leaves the sender live with the list it sent.
+    pub(crate) proof fn sent_stabilization_reply_preserves_sender(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction,
+        packet: Packet, responder: HostID, snapshot: Seq<HostID>,
+    )
+        requires
+            self.step_with_action(prev, hosts, action, Some(packet)),
+            packet.stabilization_reply() == Some((responder, snapshot)),
+        ensures self.id() == responder, self.is_live(), self.successors() == snapshot,
+    {
+    }
+
     pub(crate) proof fn completed_successor_request_effect(
         &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
         peer: HostID, request_id: nat,
@@ -269,6 +289,12 @@ impl HostState {
     pub(crate) proof fn registration_is_inactive(&self)
         requires self.init(),
         ensures !self.is_live(), self.pending_stabilization_is_closer(), self.pending_rectify_candidate().is_none(),
+    {
+    }
+
+    pub(crate) proof fn idle_has_closer_pending_stabilization(&self)
+        requires self.pending_request.is_none(),
+        ensures self.pending_stabilization_is_closer(),
     {
     }
 
