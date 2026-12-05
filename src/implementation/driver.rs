@@ -1,6 +1,6 @@
 //! In-memory dispatcher for maintenance events.
 
-use super::{CounterExhausted, Delivery, DiscardReason, HostState, Packet};
+use super::{is_live_host, CounterExhausted, Delivery, DiscardReason, HostState, Message, Packet};
 use crate::{ring::HostID, system::SystemAction};
 use std::collections::HashMap;
 use vstd::prelude::*;
@@ -29,6 +29,34 @@ pub(crate) enum Outcome {
     Ignored,
     Discarded(DiscardReason),
     Applied { sent_index: Option<usize> },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RequestTimer {
+    pub(super) host: HostID,
+    pub(super) peer: HostID,
+    pub(super) request_id: u64,
+}
+
+impl RequestTimer {
+    pub(super) fn for_packet(packet: Packet) -> (timer: Option<Self>)
+        ensures match timer {
+            Some(timer) => timer.host == packet.src && timer.peer == packet.dst
+                && packet.msg.model().query_id() == Some(timer.request_id as nat),
+            None => packet.msg.model().query_id().is_none(),
+        },
+    {
+        match packet.msg.query_id() {
+            Some(request_id) => Some(Self { host: packet.src, peer: packet.dst, request_id }),
+            None => None,
+        }
+    }
+}
+
+pub(super) enum TimerStatus {
+    Waiting,
+    Retired,
+    Ready,
 }
 
 impl Event {
@@ -115,14 +143,54 @@ impl Driver {
         driver
     }
 
-    pub(crate) fn sent_destination(&self, sent_index: usize) -> (destination: HostID)
+    pub(super) fn sent_packet(&self, sent_index: usize) -> (packet: Packet)
         requires self.valid_provenance(), sent_index < self.send_origins().len(),
+        ensures self.actions()[self.send_origins()[sent_index as int] as int].sent_packet() == Some(packet.model()),
+    {
+        self.history[sent_index]
+    }
+
+    /// An unhandled trigger must wait for its live recipient to finish its current query.
+    pub(super) fn delivery_deferred(&self, packet: Packet) -> bool {
+        if let Message::RectifyTrigger { trigger_id } = packet.msg {
+            if let Some(host) = self.hosts.get(&packet.dst.value) {
+                return host.id.value == packet.dst.value && host.is_live
+                    && host.pending_request.is_some() && !host.has_handled_trigger(packet.src, trigger_id);
+            }
+        }
+        false
+    }
+
+    pub(super) fn timer_status(&self, timer: RequestTimer) -> (status: TimerStatus)
         ensures ({
-            let packet = self.actions()[self.send_origins()[sent_index as int] as int].sent_packet();
-            packet matches Some(sent) && sent.endpoints().1 == destination
+            let states = self.model().host_states;
+            let current = states.contains_key(timer.host) && {
+                let host = states.index(timer.host);
+                host.id() == timer.host && host.is_live()
+                    && (host.pending_request matches Some((peer, request))
+                        && peer == timer.peer && request.query_id() == Some(timer.request_id as nat))
+            };
+            let peer_live = states.contains_key(timer.peer) && states.index(timer.peer).is_live();
+            (status is Retired) == !current && (status is Ready) == (current && !peer_live)
         }),
     {
-        self.history[sent_index].dst
+        broadcast use Set::lemma_map_by_contains;
+        let host = match self.hosts.get(&timer.host.value) {
+            Some(host) if host.id.value == timer.host.value && host.is_live => host,
+            _ => return TimerStatus::Retired,
+        };
+        match host.pending_request {
+            Some((peer, request))
+                if peer.value == timer.peer.value && request.query_id() == Some(timer.request_id) =>
+            {
+                if is_live_host(&self.hosts, peer) {
+                    TimerStatus::Waiting
+                } else {
+                    TimerStatus::Ready
+                }
+            },
+            _ => TimerStatus::Retired,
+        }
     }
 
     pub(crate) fn step(&mut self, id: HostID, event: Event) -> (result: Result<Outcome, CounterExhausted>)
@@ -299,10 +367,3 @@ impl Driver {
 }
 
 } // verus!
-
-#[cfg(test)]
-impl Driver {
-    pub(super) fn sent_source(&self, sent_index: usize) -> HostID {
-        self.history[sent_index].src
-    }
-}

@@ -40,9 +40,10 @@ A Verus model of Chord ring maintenance, written in Rust.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
 - The [in-memory runner](src/implementation/runner.rs) constructs a four-node
   ring whose initial state satisfies `SpecState::init`. It runs maintenance in
-  round-robin order, routing each emitted packet through the driver before
-  starting the next host's turn. Each runner step refines an action-labeled
-  system step.
+  round-robin order and routes queued packets through the driver. It defers
+  unhandled notifications for busy hosts and schedules request-specific
+  timeouts using the driver's membership state. Each runner step refines
+  an action-labeled system step.
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

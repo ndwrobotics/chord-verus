@@ -27,6 +27,15 @@ impl Message {
     pub open spec fn eq(&self, other: &Self) -> bool {
         *self == *other
     }
+
+    pub(crate) open spec fn query_id(self) -> Option<nat> {
+        match self {
+            Self::StabilizeFromSuccessorReq { request_id }
+            | Self::StabilizeFromPredecessorReq { request_id }
+            | Self::RectifyRequest { request_id, .. } => Some(request_id),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Message {
@@ -64,12 +73,7 @@ impl Packet {
     pub(crate) closed spec fn message(self) -> Message { self.msg }
 
     pub(crate) closed spec fn query_id(self) -> Option<nat> {
-        match self.msg {
-            Message::StabilizeFromSuccessorReq { request_id }
-            | Message::StabilizeFromPredecessorReq { request_id }
-            | Message::RectifyRequest { request_id, .. } => Some(request_id),
-            _ => None,
-        }
+        self.msg.query_id()
     }
 
     pub(crate) closed spec fn reply_id(self) -> Option<nat> {

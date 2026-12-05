@@ -37,6 +37,22 @@ pub enum Message {
     RectifyResponse { request_id: u64, candidate: HostID },
 }
 
+impl Message {
+    fn query_id(self) -> (id: Option<u64>)
+        ensures self.model().query_id() == match id {
+            Some(id) => Some(id as nat),
+            None => None,
+        },
+    {
+        match self {
+            Self::StabilizeFromSuccessorReq { request_id }
+            | Self::StabilizeFromPredecessorReq { request_id }
+            | Self::RectifyRequest { request_id, .. } => Some(request_id),
+            _ => None,
+        }
+    }
+}
+
 impl Default for Message {
     fn default() -> Self {
         Message::Empty
