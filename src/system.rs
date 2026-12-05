@@ -10,6 +10,8 @@ use vstd::prelude::*;
 mod convergence;
 mod finite;
 pub(crate) use finite::FiniteExecution;
+mod rounds;
+pub(crate) use rounds::CompletedRounds;
 #[cfg(verus_keep_ghost)]
 mod invariant;
 #[cfg(verus_keep_ghost)]

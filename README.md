@@ -51,6 +51,15 @@ A Verus model of Chord ring maintenance, written in Rust.
   every host takes a real `StartStabilize` step, every send is handled or
   discarded, and all pending exchanges clear within 36 steps. A completed
   round reestablishes the conditions for the next round.
+- `Runner::run_rounds` proves bounded progress from the same bootstrap across
+  any requested number of rounds covered by the capacity budget. Its ghost
+  trace records variable-length round boundaries, a stabilization start for
+  each member in each round, and next-edge dispatch for sends to live
+  recipients. A separate proof uses prefixes of one abstract execution
+  with arbitrarily many certified rounds to derive both fairness premises and invoke
+  `protocol_convergence`. That infinite premise requires continued stepping
+  and inexhaustible capacity. The current runner provides finite prefixes.
+  [Repeated rounds](src/implementation/runner/progress.rs) · [Fairness proof](src/system/convergence/rounds.rs)
 - The [bounded recovery demonstration](src/implementation/runner/recovery.rs)
   starts with one incorrect predecessor. It checks that the first maintenance
   turn repairs the ring and that every state through the remaining rounds is

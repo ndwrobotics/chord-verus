@@ -1,6 +1,7 @@
 //! Bounded progress of the serial maintenance turns from a four-node bootstrap.
 
 use super::{Outcome, Runner, BOOTSTRAP_SIZE};
+use crate::system::{CompletedRounds, FiniteExecution};
 #[cfg(verus_keep_ghost)]
 use super::{CounterExhausted, Event, Packet as ExecutablePacket, Work};
 use vstd::prelude::*;
@@ -242,7 +243,58 @@ proof fn record_drops(
     updated
 }
 
+impl FiniteExecution {
+    #[verifier::opaque]
+    spec fn extends_trace(self, prefix: Self, actions: Seq<SystemAction>, state: SpecState) -> bool {
+        self.is_valid() && self.membership_is_stable()
+            && self.actions == actions && self.states.last() == state
+            && prefix.states.len() <= self.states.len()
+            && self.states.take(prefix.states.len() as int) == prefix.states
+    }
+
+    proof fn extends_trace_transitively(
+        self, middle: Self, prefix: Self, actions: Seq<SystemAction>, state: SpecState,
+        middle_actions: Seq<SystemAction>, middle_state: SpecState,
+    )
+        requires
+            self.extends_trace(middle, actions, state),
+            middle.extends_trace(prefix, middle_actions, middle_state),
+        ensures self.extends_trace(prefix, actions, state),
+    {
+        reveal(FiniteExecution::extends_trace);
+        broadcast use vstd::seq::group_seq_axioms;
+        assert(prefix.states.len() <= middle.states.len() <= self.states.len());
+        assert(self.states.take(prefix.states.len() as int) =~= prefix.states);
+    }
+}
+
 impl Runner {
+    #[verifier::opaque]
+    spec fn records_step(&self, before: &Self) -> bool {
+        let actions = before.actions();
+        let action = self.actions().last();
+        self.actions() == actions.push(action)
+            && self.model().same_membership(before.model())
+            && self.model().next_non_join_with_current_replies(before.model())
+            && self.model().next_with_action(before.model(), action)
+            && action.has_valid_origin(actions.len(), |t: nat| actions[t as int])
+    }
+
+    proof fn extend_turn_trace(&self, before: &Self, trace: FiniteExecution, prefix: FiniteExecution)
+        -> (extended: FiniteExecution)
+        requires
+            self.records_step(before),
+            trace.extends_trace(prefix, before.actions(), before.model()),
+        ensures extended.extends_trace(prefix, self.actions(), self.model()),
+    {
+        reveal(Runner::records_step);
+        reveal(FiniteExecution::extends_trace);
+        broadcast use vstd::seq::group_seq_axioms;
+        let extended = trace.append(self.model(), self.actions().last());
+        assert(extended.states.take(prefix.states.len() as int) =~= prefix.states);
+        extended
+    }
+
     spec fn storage_ready(&self, budget: nat) -> bool {
         forall |id: HostID| #[trigger] self.model().is_member(id) ==>
             self.model().host_states.index(id).next_request_id + budget <= u64::MAX
@@ -739,6 +791,7 @@ impl Runner {
             }),
             final(self).actions().len() == old(self).actions().len() + 1,
             final(self).actions().take(old(self).actions().len() as int) == old(self).actions(),
+            final(self).records_step(old(self)),
             final(self).storage_ready((budget - 1) as nat),
             if turn is Start {
                 final(self).next_host == (old(self).next_host + 1) % 4
@@ -765,6 +818,7 @@ impl Runner {
             let edge = before.actions().len();
             let label = self.actions()[edge as int];
             assert(label == self.actions().last());
+            assert(self.records_step(&before)) by { reveal(Runner::records_step); }
             let dropped = if let Turn::Deliver { index } = turn {
                 before.driver.sent_origin(index);
                 let origin = before.driver.send_origins()[index as int];
@@ -791,13 +845,16 @@ impl Runner {
         (matches!(result, Ok(Outcome::Applied { sent_index: None })), Ghost((next, before.retired_after(turn), discarded)))
     }
 
-    #[verifier::rlimit(20)]
-    fn run_turn(&mut self, Ghost(start): Ghost<nat>, Ghost(drops): Ghost<Map<nat, nat>>)
-        -> (updated: Ghost<Map<nat, nat>>)
+    #[verifier::rlimit(60)]
+    fn run_turn(
+        &mut self, Ghost(start): Ghost<nat>, Ghost(drops): Ghost<Map<nat, nat>>,
+        Ghost(prefix): Ghost<FiniteExecution>,
+    ) -> (updated: Ghost<(Map<nat, nat>, FiniteExecution)>)
         requires
             old(self).round_boundary(), old(self).storage_ready(MAX_TURN_STEPS as nat),
             start <= old(self).actions().len(), served(old(self).actions(), drops, start, None),
             valid_drops(old(self).actions(), drops, old(self).model()),
+            prefix.extends_trace(prefix, old(self).actions(), old(self).model()),
         ensures
             final(self).round_boundary(),
             final(self).next_host == (old(self).next_host + 1) % 4,
@@ -806,8 +863,9 @@ impl Runner {
             final(self).actions()[old(self).actions().len() as int].starts_stabilization(HostID {
                 value: old(self).next_host as u64,
             }),
-            served(final(self).actions(), updated@, start, None),
-            valid_drops(final(self).actions(), updated@, final(self).model()),
+            served(final(self).actions(), updated@.0, start, None),
+            valid_drops(final(self).actions(), updated@.0, final(self).model()),
+            updated@.1.extends_trace(prefix, final(self).actions(), final(self).model()),
             forall |id: HostID| #[trigger] final(self).model().is_member(id) ==>
                 final(self).model().host_states.index(id).next_request_id
                     <= old(self).model().host_states.index(id).next_request_id + MAX_TURN_STEPS,
@@ -818,6 +876,7 @@ impl Runner {
         let ghost mut discarded = drops;
         let ghost initial = self.actions().len();
         let ghost mut budget = MAX_TURN_STEPS as nat;
+        let ghost mut trace = prefix;
         loop
             invariant
                 self.turn_state(turn, retired), !(turn is Done),
@@ -826,6 +885,7 @@ impl Runner {
                 initial <= self.actions().len(),
                 self.actions().len() + budget == initial + MAX_TURN_STEPS,
                 self.actions().take(initial as int) == old(self).actions(),
+                trace.extends_trace(prefix, self.actions(), self.model()),
                 (turn is Start) == (self.actions().len() == initial),
                 if turn is Start { self.next_host == old(self).next_host } else {
                     self.next_host == (old(self).next_host + 1) % 4
@@ -849,6 +909,7 @@ impl Runner {
             proof {
                 broadcast use vstd::seq::group_seq_axioms;
                 assert(self.actions().take(initial as int) =~= before.actions().take(initial as int));
+                trace = self.extend_turn_trace(&before, trace, prefix);
                 assert forall |peer: HostID| #[trigger] self.model().is_member(peer) implies
                     self.model().host_states.index(peer).next_request_id + budget - 1
                         <= old(self).model().host_states.index(peer).next_request_id + MAX_TURN_STEPS by {
@@ -861,21 +922,29 @@ impl Runner {
                 budget = (budget - 1) as nat;
             }
             if done {
-                return Ghost(discarded);
+                return Ghost((discarded, trace));
             }
         }
     }
 
     /// Steps the normal scheduler until each fixed member has completed one turn.
-    pub(crate) fn run_round(&mut self) -> (dropped: Ghost<Map<nat, nat>>)
-        requires old(self).round_boundary(), old(self).round_capacity(1),
+    #[verifier::rlimit(60)]
+    fn run_round(&mut self, Ghost(prefix): Ghost<FiniteExecution>)
+        -> (completed: Ghost<(Map<nat, nat>, FiniteExecution)>)
+        requires
+            old(self).round_boundary(), old(self).round_capacity(1),
+            prefix.is_valid(), prefix.membership_is_stable(),
+            prefix.actions == old(self).actions(), prefix.states.last() == old(self).model(),
         ensures
             final(self).round_boundary(),
             final(self).scheduled_host() == old(self).scheduled_host(),
-            final(self).actions().len() <= old(self).actions().len() + MAX_ROUND_STEPS,
+            old(self).actions().len() < final(self).actions().len() <= old(self).actions().len() + MAX_ROUND_STEPS,
             final(self).actions().take(old(self).actions().len() as int) == old(self).actions(),
-            served(final(self).actions(), dropped@, old(self).actions().len(), None),
-            valid_drops(final(self).actions(), dropped@, final(self).model()),
+            served(final(self).actions(), completed@.0, old(self).actions().len(), None),
+            valid_drops(final(self).actions(), completed@.0, final(self).model()),
+            completed@.1.is_valid(), completed@.1.membership_is_stable(),
+            completed@.1.actions == final(self).actions(), completed@.1.states.last() == final(self).model(),
+            completed@.1.states.take(prefix.states.len() as int) == prefix.states,
             final(self).model().same_membership(old(self).model()),
             forall |id: HostID| #[trigger] final(self).model().is_member(id) ==>
                 final(self).model().host_states.index(id).pending_request.is_none()
@@ -888,6 +957,12 @@ impl Runner {
         let ghost start = self.actions().len();
         let ghost mut drops = Map::<nat, nat>::empty();
         let ghost mut starts = Seq::<nat>::empty();
+        let ghost mut trace = prefix;
+        assert(trace.extends_trace(prefix, self.actions(), self.model())) by {
+            reveal(FiniteExecution::extends_trace);
+            broadcast use vstd::seq::group_seq_axioms;
+            assert(trace.states.take(trace.states.len() as int) =~= trace.states);
+        };
         proof {
             self.boundary_idle();
             vstd::arithmetic::div_mod::lemma_small_mod(self.next_host as nat, 4);
@@ -903,8 +978,9 @@ impl Runner {
                     old(self).model().is_member(id) && self.model().host_states.index(id).next_request_id
                         <= old(self).model().host_states.index(id).next_request_id + turns * MAX_TURN_STEPS,
                 self.next_host == (old(self).next_host + turns) % 4,
-                start <= self.actions().len() <= start + turns * MAX_TURN_STEPS,
+                start + turns <= self.actions().len() <= start + turns * MAX_TURN_STEPS,
                 self.actions().take(start as int) == old(self).actions(),
+                trace.extends_trace(prefix, self.actions(), self.model()),
                 served(self.actions(), drops, start, None),
                 valid_drops(self.actions(), drops, self.model()),
                 starts.len() == turns,
@@ -920,7 +996,13 @@ impl Runner {
             assert(self.storage_ready(MAX_TURN_STEPS as nat));
             proof { self.boundary_idle(); }
             let ghost before = *self;
-            let Ghost(updated) = self.run_turn(Ghost(start), Ghost(drops));
+            assert(trace.extends_trace(trace, self.actions(), self.model())) by {
+                reveal(FiniteExecution::extends_trace);
+                broadcast use vstd::seq::group_seq_axioms;
+                assert(trace.states.take(trace.states.len() as int) =~= trace.states);
+            };
+            let Ghost(result) = self.run_turn(Ghost(start), Ghost(drops), Ghost(trace));
+            let ghost (updated, extended) = result;
             proof {
                 self.boundary_idle();
                 broadcast use vstd::seq::group_seq_axioms;
@@ -949,12 +1031,21 @@ impl Runner {
                     }
                 };
                 drops = updated;
+                extended.extends_trace_transitively(
+                    trace, prefix, self.actions(), self.model(), before.actions(), before.model(),
+                );
+                trace = extended;
             }
             turns += 1;
         }
         proof {
+            reveal(FiniteExecution::extends_trace);
             self.boundary_idle();
             old(self).boundary_idle();
+            assert forall |id: HostID| #[trigger] self.model().is_member(id) == old(self).model().is_member(id) by {
+                assert(self.model().host_states.contains_key(id) == (id.value < 4));
+                assert(old(self).model().host_states.contains_key(id) == (id.value < 4));
+            };
             use vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse;
             lemma_fundamental_div_mod_converse(old(self).next_host + 4, 4, 1, old(self).next_host as int);
             assert forall |id: HostID| #[trigger] old(self).model().is_member(id) implies
@@ -973,7 +1064,86 @@ impl Runner {
                 assert(self.actions()[edge].starts_stabilization(id));
             };
         }
-        Ghost(drops)
+        Ghost((drops, trace))
+    }
+
+    /// Drives successive rounds from bootstrap using the normal scheduler.
+    pub(crate) fn run_rounds(&mut self, rounds: usize) -> (completed: Ghost<CompletedRounds>)
+        requires
+            old(self).round_boundary(), old(self).round_capacity(rounds as nat),
+            old(self).model().init(), old(self).actions().len() == 0,
+        ensures
+            completed@.certifies(rounds as nat),
+            completed@.trace.states[0] == old(self).model(),
+            completed@.trace.states.last() == final(self).model(),
+            completed@.trace.actions == final(self).actions(),
+            final(self).round_boundary(),
+            rounds <= final(self).actions().len() <= rounds * MAX_ROUND_STEPS,
+    {
+        let ghost mut completed = CompletedRounds {
+            trace: FiniteExecution { states: seq![self.model()], actions: self.actions() },
+            boundaries: seq![0nat],
+        };
+        let mut round = 0usize;
+        while round < rounds
+            invariant
+                round <= rounds,
+                self.round_boundary(), self.round_capacity((rounds - round) as nat),
+                completed.certifies(round as nat),
+                completed.trace.states[0] == old(self).model(),
+                completed.trace.states.last() == self.model(),
+                completed.trace.actions == self.actions(),
+                round <= self.actions().len() <= round * MAX_ROUND_STEPS,
+            decreases rounds - round,
+        {
+            let ghost before = *self;
+            assert(MAX_ROUND_STEPS == 36);
+            assert(self.round_capacity(1)) by {
+                assert forall |id: HostID| #[trigger] self.model().is_member(id) implies
+                    self.model().host_states.index(id).next_request_id + MAX_ROUND_STEPS <= u64::MAX by {
+                    assert(self.model().host_states.index(id).next_request_id
+                        + (rounds - round) * MAX_ROUND_STEPS <= u64::MAX);
+                };
+            };
+            let Ghost(result) = self.run_round(Ghost(completed.trace));
+            let ghost (drops, trace) = result;
+            proof {
+                broadcast use vstd::seq::group_seq_axioms;
+                let start = before.actions().len();
+                assert(0 < completed.trace.states.len() <= trace.states.len());
+                assert(trace.states[0] == completed.trace.states[0]);
+                assert(trace.states.last() == trace.states[trace.states.len() - 1]);
+                assert(self.model().same_membership(trace.states[0]));
+                assert(before.model().same_membership(trace.states[0]));
+                assert forall |edge: int| start <= edge < trace.actions.len()
+                    && #[trigger] trace.actions[edge].sent_packet().is_some()
+                    && trace.states[0].is_member(trace.actions[edge].sent_packet().unwrap().dst) implies
+                        edge + 1 < trace.actions.len() && trace.actions[edge + 1].dispatches_send(edge as nat) by {
+                    let packet = trace.actions[edge].sent_packet().unwrap();
+                    assert(self.model().is_member(packet.dst));
+                    if drops.get((edge + 1) as nat) == Some(edge as nat) {
+                        assert(drops.contains_key((edge + 1) as nat));
+                        assert(drops.index((edge + 1) as nat) == edge);
+                    }
+                };
+                assert forall |id: HostID| #[trigger] trace.states[0].is_member(id) implies
+                    exists |edge: int| start <= edge < trace.actions.len()
+                        && #[trigger] trace.actions[edge].starts_stabilization(id) by {
+                    assert(before.model().is_member(id));
+                };
+                assert forall |id: HostID| #[trigger] self.model().is_member(id) implies
+                    self.model().host_states.index(id).next_request_id
+                        + (rounds - round - 1) * MAX_ROUND_STEPS <= u64::MAX by {
+                    assert(before.model().is_member(id));
+                    assert(before.model().host_states.index(id).next_request_id
+                        + (rounds - round) * MAX_ROUND_STEPS <= u64::MAX);
+                };
+                assert(self.actions().len() <= (round + 1) * MAX_ROUND_STEPS);
+                completed = completed.append_round(trace, round as nat);
+            }
+            round += 1;
+        }
+        Ghost(completed)
     }
 
 }
@@ -991,13 +1161,11 @@ mod tests {
         // Check both its stabilization timeout and rectification's predecessor timeout.
         for predecessors in [[7, 1, 9, 3], [0, 1, 2, 3], [7, 10, 11, 12]] {
             let mut runner = Runner::with_predecessors(predecessors.map(HostID::new));
-            for _ in 0..2 {
-                runner.run_round();
-                assert_eq!(runner.next_host, 0);
-                assert!(runner.immediate_reply.is_none());
-                for id in 0..4 {
-                    assert!(runner.driver.host(HostID::new(id)).unwrap().pending_request.is_none());
-                }
+            runner.run_rounds(2);
+            assert_eq!(runner.next_host, 0);
+            assert!(runner.immediate_reply.is_none());
+            for id in 0..4 {
+                assert!(runner.driver.host(HostID::new(id)).unwrap().pending_request.is_none());
             }
         }
     }
