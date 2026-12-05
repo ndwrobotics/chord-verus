@@ -38,6 +38,9 @@ A Verus model of Chord ring maintenance, written in Rust.
   assumptions. The proof establishes live first successors, correct first
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
+- Verus checks that the driver's bounded first-successor walk resolves a key to
+  its unique live owner from any live start on an ideal ring.
+  [Ownership specification](src/system/routing.rs) · [Driver lookup](src/implementation/driver/routing.rs)
 - [`src/implementation/`](src/implementation/) is a scaffold for the executable
   protocol and its refinement proofs.
 

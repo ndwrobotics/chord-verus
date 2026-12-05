@@ -15,6 +15,8 @@ mod preservation;
 #[cfg(verus_keep_ghost)]
 mod proofs;
 #[cfg(verus_keep_ghost)]
+mod routing;
+#[cfg(verus_keep_ghost)]
 mod topology;
 
 verus! {

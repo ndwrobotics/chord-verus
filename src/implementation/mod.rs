@@ -97,6 +97,7 @@ impl HostState {
         ensures
             host.model().id() == id,
             host.model().successors() == successors@,
+            host.model().predecessor() == predecessor,
             host.model().is_live(),
             host.model().has_initial_request_state(),
             host.model().has_valid_positions(),

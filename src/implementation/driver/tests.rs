@@ -232,3 +232,41 @@ fn driver_accepts_a_matching_reply_with_a_delayed_snapshot() {
     ));
     assert_eq!(driver.hosts[&10].successors.map(|id| id.value), [20, 30, 40]);
 }
+
+#[test]
+fn lookup_from_every_member_on_a_non_bootstrap_ring() {
+    let modulus = 1u64 << crate::ring::M;
+    let ids = [4, 11, 25, 84, modulus - 10];
+    let mut hosts = HashMap::new();
+    for (i, &value) in ids.iter().enumerate() {
+        let successors = [1, 2, 3].map(|offset| HostID::new(ids[(i + offset) % ids.len()]));
+        let predecessor = HostID::new(ids[(i + ids.len() - 1) % ids.len()]);
+        hosts.insert(
+            value,
+            HostState::new(HostID::new(value), successors, predecessor),
+        );
+    }
+    hosts.insert(14, HostState::inactive(HostID::new(14)));
+    let driver = Driver::new(hosts);
+
+    for start in ids.map(HostID::new) {
+        for (key, expected) in [
+            (4, 4),                       // Exact hit.
+            (84, 84),                     // Exact hit after multiple hops from some starts.
+            (12, 25),                     // Strictly between adjacent members.
+            (14, 25),                     // Inactive position.
+            (0, 4),                       // Wraparound, low side.
+            (modulus - 1, 4),             // Wraparound, high side.
+            (modulus - 10, modulus - 10), // Exact hit near the top of the ring.
+        ] {
+            assert_eq!(
+                driver.lookup(start, HostID::new(key)).map(|id| id.value),
+                Some(expected),
+            );
+        }
+    }
+
+    for start in [14, 15].map(HostID::new) {
+        assert!(driver.lookup(start, HostID::new(4)).is_none());
+    }
+}

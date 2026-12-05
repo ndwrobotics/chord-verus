@@ -45,6 +45,51 @@ impl SpecState {
         }
     }
 
+    /// The routing walk needs the live, unskipped first edge of an ideal ring.
+    pub(crate) proof fn ideal_first_successor(self, member: HostID)
+        requires self.is_ideal(), self.is_member(member),
+        ensures self.is_immediate_successor(member, self.first_successor(member)),
+    {
+    }
+
+    /// The driver's four ordered bootstrap positions already form an ideal ring.
+    pub(crate) proof fn four_node_ring_is_ideal(self, a: HostID, b: HostID, c: HostID, d: HostID)
+        requires
+            a.value < b.value < c.value < d.value,
+            self.host_states.dom() == set![a, b, c, d],
+            self.is_member(a), self.is_member(b), self.is_member(c), self.is_member(d),
+            self.host_states.index(a).successors() == seq![b, c, d],
+            self.host_states.index(b).successors() == seq![c, d, a],
+            self.host_states.index(c).successors() == seq![d, a, b],
+            self.host_states.index(d).successors() == seq![a, b, c],
+            self.host_states.index(a).predecessor() == d,
+            self.host_states.index(b).predecessor() == a,
+            self.host_states.index(c).predecessor() == b,
+            self.host_states.index(d).predecessor() == c,
+        ensures self.is_ideal(),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        broadcast use vstd::set::group_set_lemmas;
+        assert forall |member: HostID| #[trigger] self.is_member(member) implies ({
+            let successors = self.host_states.index(member).successors();
+            successors.len() == R
+                && self.has_correct_neighbors(member)
+                && (forall |s: HostID| #[trigger] successors.contains(s) ==> self.is_member(s))
+                && successors[1..] == self.host_states.index(successors[0]).successors()[..R - 1]
+        }) by {
+            let successors = self.host_states.index(member).successors();
+            let successor = successors[0];
+            let predecessor = self.host_states.index(member).predecessor();
+            assert(member == a || member == b || member == c || member == d);
+            assert forall |other: HostID| #[trigger] self.is_member(other) implies
+                !between(member, other, successor) && !between(predecessor, other, member) by {
+                assert(other == a || other == b || other == c || other == d);
+            };
+            assert(self.has_correct_neighbors(member));
+            assert(successors[1..] =~= self.host_states.index(successor).successors()[..R - 1]);
+        };
+    }
+
     proof fn ordered_reciprocal_neighbors_are_correct(self, member: HostID)
         requires
             self.one_live_successor(), self.ordered_ring(), self.reciprocal_best_successors(),

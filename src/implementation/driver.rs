@@ -9,6 +9,7 @@ use crate::{
 use std::collections::HashMap;
 use vstd::prelude::*;
 
+mod routing;
 #[cfg(test)]
 mod tests;
 
@@ -119,6 +120,7 @@ impl Driver {
     pub(crate) fn bootstrap() -> (driver: Self)
         ensures
             driver.model().init(),
+            driver.model().is_ideal(),
             driver.actions().len() == 0,
             driver.valid_provenance(),
     {
@@ -160,6 +162,7 @@ impl Driver {
             assert(state.host_states.index(c).successors() =~= seq![d, a, b]);
             assert(state.host_states.index(d).successors() =~= seq![a, b, c]);
             state.init_four_node_ring(a, b, c, d);
+            state.four_node_ring_is_ideal(a, b, c, d);
         }
         driver
     }
