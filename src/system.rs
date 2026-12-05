@@ -8,10 +8,12 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 mod convergence;
+#[cfg(verus_keep_ghost)]
+pub(crate) use convergence::repair_round_bound;
 mod finite;
 pub(crate) use finite::FiniteExecution;
 mod rounds;
-pub(crate) use rounds::CompletedRounds;
+pub(crate) use rounds::{CompletedRounds, MaintenanceRounds};
 #[cfg(verus_keep_ghost)]
 mod invariant;
 #[cfg(verus_keep_ghost)]
@@ -42,6 +44,13 @@ pub(crate) ghost enum SystemAction {
 }
 
 impl SystemAction {
+    pub(crate) open spec fn received_origin(self) -> Option<nat> {
+        match self {
+            Self::Host { received_from, .. } => received_from,
+            _ => None,
+        }
+    }
+
     pub(crate) open spec fn sent_packet(self) -> Option<Packet> {
         match self {
             Self::Host { sent, .. } => sent,
@@ -94,6 +103,11 @@ impl SpecState {
 
     pub(crate) open spec fn same_membership(self, other: Self) -> bool {
         forall |id: HostID| #[trigger] self.is_member(id) == other.is_member(id)
+    }
+
+    pub(crate) open spec fn members_idle(self) -> bool {
+        forall |id: HostID| #[trigger] self.is_member(id) ==>
+            self.host_states.index(id).pending_request.is_none()
     }
 
     pub(crate) proof fn chain_same_membership(self, middle: Self, prior: Self)

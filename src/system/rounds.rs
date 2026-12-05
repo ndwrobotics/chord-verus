@@ -13,6 +13,118 @@ pub(crate) ghost struct CompletedRounds {
     pub boundaries: Seq<nat>,
 }
 
+/// Completed rounds in a stable suffix of a trace that begins at bootstrap.
+pub(crate) ghost struct MaintenanceRounds {
+    pub trace: FiniteExecution,
+    pub boundaries: Seq<nat>,
+}
+
+impl MaintenanceRounds {
+    pub(crate) open spec fn ideal_from_boundary(self, first: nat, last: nat) -> bool {
+        forall |round: int| first <= round <= last ==>
+            #[trigger] self.trace.states[self.boundaries[round] as int].is_ideal()
+    }
+
+    pub(crate) open spec fn certifies(self, start: nat, rounds: nat) -> bool {
+        let trace = self.trace;
+        let end = trace.actions.len();
+        trace.is_valid() && trace.stable_between(start, end) && trace.serial_dispatches(start, end)
+            && self.boundaries.len() == rounds + 1 && self.boundaries[0] == start
+            && self.boundaries[rounds as int] == end
+            && (forall |i: int| 0 <= i <= rounds ==> {
+                let edge = #[trigger] self.boundaries[i];
+                start <= edge <= end && trace.states[edge as int].members_idle()
+            })
+            && (forall |i: int| 0 <= i < rounds ==> #[trigger] self.covers_round(i))
+    }
+
+    pub(crate) open spec fn covers_round(self, i: int) -> bool {
+        let from = self.boundaries[i];
+        let to = self.boundaries[i + 1];
+        from < to && self.trace.starts_members_in(from, to) && self.trace.drains_live_sends(from, to)
+    }
+
+    pub(crate) proof fn initial(trace: FiniteExecution) -> (rounds: Self)
+        requires trace.is_valid(), trace.states.last().members_idle(),
+        ensures rounds.trace == trace, rounds.certifies(trace.actions.len(), 0),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        Self { trace, boundaries: seq![trace.actions.len()] }
+    }
+
+    pub(crate) proof fn extend(self, trace: FiniteExecution, start: nat, rounds: nat) -> (next: Self)
+        requires
+            self.certifies(start, rounds), trace.is_valid(),
+            trace.actions.take(self.trace.actions.len() as int) == self.trace.actions,
+            trace.states.take(self.trace.states.len() as int) == self.trace.states,
+            ({
+                let from = self.trace.actions.len();
+                let to = trace.actions.len();
+                from < to && trace.states.last().members_idle()
+                    && trace.stable_between(from, to) && trace.serial_dispatches(from, to)
+                    && trace.starts_members_in(from, to) && trace.drains_live_sends(from, to)
+            }),
+        ensures next.trace == trace, next.certifies(start, rounds + 1),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        let mid = self.trace.actions.len();
+        let end = trace.actions.len();
+        let next = Self { trace, boundaries: self.boundaries.push(end) };
+        assert(trace.states[start as int] == self.trace.states[start as int]);
+        assert(trace.states[mid as int] == self.trace.states[mid as int]);
+        assert forall |t: int| start <= t <= end implies
+            #[trigger] trace.states[t].same_membership(trace.states[start as int]) by {
+            if t <= mid {
+                assert(trace.states[t] == self.trace.states[t]);
+            } else {
+                trace.states[t].chain_same_membership(trace.states[mid as int], trace.states[start as int]);
+            }
+        };
+        assert forall |t: int| start <= t < end implies
+            match #[trigger] trace.actions[t].received_origin() {
+                Some(origin) => start <= origin && origin + 1 == t,
+                None => true,
+            } by {
+            if t < mid {
+                assert(trace.actions[t] == self.trace.actions[t]);
+            }
+        };
+        assert forall |i: int| 0 <= i <= rounds + 1 implies ({
+            let edge = #[trigger] next.boundaries[i];
+            start <= edge <= end && trace.states[edge as int].members_idle()
+        }) by {
+            if i <= rounds {
+                let edge = self.boundaries[i];
+                assert(trace.states[edge as int] == self.trace.states[edge as int]);
+            }
+        };
+        assert forall |i: int| 0 <= i < rounds + 1 implies #[trigger] next.covers_round(i) by {
+            if i < rounds {
+                assert(self.covers_round(i));
+                let from = self.boundaries[i];
+                let to = self.boundaries[i + 1];
+                assert(trace.states[from as int] == self.trace.states[from as int]);
+                assert forall |id: HostID| #[trigger] trace.states[from as int].is_member(id) implies
+                    exists |edge: int| from <= edge < to && #[trigger] trace.actions[edge].starts_stabilization(id) by {
+                    let edge = choose |edge: int| from <= edge < to
+                        && #[trigger] self.trace.actions[edge].starts_stabilization(id);
+                    assert(trace.actions[edge] == self.trace.actions[edge]);
+                };
+                assert forall |edge: int| from <= edge < to
+                    && (#[trigger] trace.actions[edge].sent_packet() matches Some(packet)
+                        && trace.states[edge + 1].is_member(packet.dst)) implies
+                    edge + 1 < to && trace.actions[edge + 1].dispatches_send(edge as nat) by {
+                    assert(trace.actions[edge] == self.trace.actions[edge]);
+                    assert(trace.states[edge + 1] == self.trace.states[edge + 1]);
+                    assert(edge + 1 < to);
+                    assert(trace.actions[edge + 1] == self.trace.actions[edge + 1]);
+                };
+            }
+        };
+        next
+    }
+}
+
 impl FiniteExecution {
     /// On a fixed-membership trace, sends to live recipients are dispatched on
     /// the next edge. Sends to absent recipients have no abstract dispatch.

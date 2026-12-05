@@ -24,7 +24,7 @@
 //! timeout on the current predecessor query.
 
 use super::{SpecExecution, SystemAction};
-use crate::{hosts::{HostAction, Packet}, ring::HostID};
+use crate::{hosts::{HostAction, Packet}, ring::HostID, system::FiniteExecution};
 use vstd::prelude::*;
 
 verus! {
@@ -127,6 +127,20 @@ impl SpecExecution {
             } && origin == sent_at && received == packet && id == packet.endpoints().1,
     {
         let at = choose |at: nat| sent_at < at && #[trigger] self.dispatches_send(at, sent_at);
+        self.rectify_dispatch_was_handled(sent_at, at, packet)
+    }
+
+    pub(super) proof fn rectify_dispatch_was_handled(self, sent_at: nat, at: nat, packet: Packet)
+        -> (handled: nat)
+        requires
+            self.is_valid(), sent_at < at, self.dispatches_send(at, sent_at),
+            (self.actions)(sent_at).sent_packet() == Some(packet), packet.rectify_trigger().is_some(),
+        ensures
+            sent_at < handled <= at,
+            (self.actions)(handled) matches SystemAction::Host {
+                id, action: HostAction::HandlePacket { packet: received }, received_from: Some(origin), ..
+            } && origin == sent_at && received == packet && id == packet.endpoints().1,
+    {
         assert(self.valid_step_at(at));
         let (id, action, sent) = match (self.actions)(at) {
             SystemAction::Host { id, action, sent, .. } => (id, action, sent),
@@ -165,7 +179,7 @@ impl SpecExecution {
     }
 
     /// The receiving host, candidate, and send edge of a handled notification.
-    spec fn rectify_handling_at(self, at: nat) -> Option<(HostID, HostID, nat)> {
+    pub(super) open spec fn rectify_handling_at(self, at: nat) -> Option<(HostID, HostID, nat)> {
         match (self.actions)(at) {
             SystemAction::Host {
                 id, action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
@@ -262,7 +276,7 @@ impl SpecExecution {
     }
 
     /// A pending candidate came from a handled trigger and remains pending until this state.
-    proof fn pending_rectify_candidate_origin(self, id: HostID, at: nat, candidate: HostID)
+    pub(super) proof fn pending_rectify_candidate_origin(self, id: HostID, at: nat, candidate: HostID)
         -> (origin: (nat, nat))
         requires
             self.is_valid(), self.trace(at).is_member(id),
@@ -366,6 +380,56 @@ impl SpecExecution {
             }
         }
         drained_by
+    }
+
+    pub(super) proof fn serial_rectifications_install_live(
+        self, trace: FiniteExecution, start: nat,
+    )
+        requires
+            self.is_valid(), self.membership_stable_from(start),
+            trace.is_valid(), start <= trace.actions.len(), trace.states[start as int].members_idle(),
+            trace.serial_dispatches(start, trace.actions.len()),
+            forall |t: nat| t <= trace.actions.len() ==> #[trigger] self.trace(t) == trace.states[t as int],
+            forall |t: nat| t < trace.actions.len() ==> #[trigger] (self.actions)(t) == trace.actions[t as int],
+            forall |t: nat| trace.actions.len() <= t ==> #[trigger] (self.actions)(t) == SystemAction::Stutter,
+        ensures self.live_rectify_installations_from(start),
+    {
+        assert forall |at: nat| start <= at && #[trigger] self.rectify_installation_at(at).is_some()
+            implies self.trace(at + 1).is_member(self.rectify_installation_at(at).unwrap()) by {
+            assert(at < trace.actions.len());
+            let candidate = self.rectify_installation_at(at).unwrap();
+            assert(self.valid_step_at(at));
+            let (id, action, sent) = if let SystemAction::Host { id, action, sent, .. } = (self.actions)(at) {
+                (id, action, sent)
+            } else {
+                assert(false);
+                arbitrary()
+            };
+            let before = self.trace(at).host_states;
+            self.trace(at + 1).host_states.index(id).rectify_installation_effect(
+                &before.index(id), before, action, sent,
+            );
+            let (handled, sent_at) = self.pending_rectify_candidate_origin(id, at, candidate);
+            if handled < start {
+                self.same_membership_at(start, start, at);
+                assert(self.trace(start).is_member(id));
+                self.trace(start).host_states.index(id).idle_has_no_pending_queries();
+                assert(self.trace(start).host_states.index(id).pending_rectify_candidate() == Some(candidate));
+                assert(false);
+            }
+            assert(self.rectify_handling_at(handled) == Some((id, candidate, sent_at)));
+            assert(trace.actions[handled as int].received_origin() == Some(sent_at));
+            assert(start <= sent_at);
+            self.rectify_handling_records_trigger(handled, sent_at);
+            assert(self.valid_step_at(sent_at));
+            if let SystemAction::Host { id: sender, action, sent: Some(packet), .. } = (self.actions)(sent_at) {
+                let before_send = self.trace(sent_at).host_states;
+                self.trace(sent_at + 1).host_states.index(sender).sent_rectify_trigger_uses_allocated_id(
+                    &before_send.index(sender), before_send, action, packet,
+                );
+                self.same_membership_at(start, sent_at, at + 1);
+            }
+        };
     }
 
     /// Once old notifications drain, every rectify assignment installs a live member.

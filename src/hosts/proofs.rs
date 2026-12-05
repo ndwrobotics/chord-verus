@@ -5,6 +5,15 @@ use vstd::prelude::*;
 verus! {
 
 impl HostState {
+    pub(crate) proof fn idle_has_no_pending_queries(&self)
+        requires self.pending_request.is_none(),
+        ensures self.pending_successor_request().is_none(),
+            self.pending_predecessor_request().is_none(),
+            self.pending_rectify_request().is_none(),
+            self.pending_rectify_candidate().is_none(),
+    {
+    }
+
     pub(crate) proof fn idle_has_closer_pending_stabilization(&self)
         requires self.pending_request.is_none(),
         ensures self.pending_stabilization_is_closer(),

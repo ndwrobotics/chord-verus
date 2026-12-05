@@ -5,12 +5,26 @@ use crate::{hosts::R, ring::HostID, system::FiniteExecution};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::system::SystemAction;
+use {
+    super::membership::MembershipRunner,
+    crate::system::SystemAction,
+};
 
 verus! {
 
 pub(crate) const TURN_STEPS: usize = 6;
 pub(crate) const ROUND_STEPS: usize = TURN_STEPS * BOOTSTRAP_SIZE;
+
+// Verify the recovery call using only the membership runner's public contracts.
+#[cfg(verus_keep_ghost)]
+fn recover_membership_bootstrap(predecessors: [HostID; BOOTSTRAP_SIZE]) -> (runner: MembershipRunner)
+    requires forall |i: int| 0 <= i < BOOTSTRAP_SIZE ==> (#[trigger] predecessors@[i]).well_formed(),
+    ensures runner.execution().states.last().is_ideal(),
+{
+    let mut runner = MembershipRunner::new(predecessors);
+    runner.run_until_ideal(41);
+    runner
+}
 
 spec fn scheduled(action: SystemAction, edge: nat) -> bool {
     let phase = edge % (TURN_STEPS as nat);

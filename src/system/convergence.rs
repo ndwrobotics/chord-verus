@@ -5,6 +5,8 @@ mod neighbors;
 mod successor_lists;
 mod rounds;
 mod membership;
+mod bounded;
+pub(crate) use bounded::repair_round_bound;
 
 use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
@@ -36,7 +38,7 @@ impl SpecState {
     }
 
     pub closed spec fn is_ideal(self) -> bool {
-        forall |member: HostID| self.is_member(member) ==> {
+        forall |member: HostID| #[trigger] self.is_member(member) ==> {
             let host: HostState = self.host_states.index(member);
             let successors = host.successors();
             let first_successor_id: HostID = successors[0];
@@ -71,9 +73,9 @@ impl SpecState {
         ensures self.is_ideal(),
     {
         broadcast use vstd::seq::group_seq_axioms;
-        assert forall |member: HostID| self.is_member(member) implies {
+        assert forall |member: HostID| #[trigger] self.is_member(member) implies {
             let successors = self.host_states.index(member).successors();
-            successors.len() == R && #[trigger] self.has_correct_neighbors(member)
+            successors.len() == R && self.has_correct_neighbors(member)
                 && (forall |s: HostID| #[trigger] successors.contains(s) ==> self.is_member(s))
                 && successors[1..] == self.host_states.index(successors[0]).successors()[..R - 1]
         } by {
@@ -412,21 +414,37 @@ impl SpecExecution {
             from <= finished,
             exists |i: int| #[trigger] self.trace(finished).is_best_succ(id, i) && i < bound,
     {
-        broadcast use vstd::map::group_map_lemmas;
-        broadcast use vstd::seq::group_seq_axioms;
-
         let start = self.stabilization_at_or_after(stable_from, from, id);
-        self.stabilization_starts_request(id, start);
-        let initial_host = self.trace(start).host_states.index(id);
-        let query = (initial_host.successors()[0], initial_host.request_counter());
-
-        // Starting again requires an idle host, so this request finishes before then.
         self.same_membership_at(stable_from, from, start + 1);
         assert(self.trace(start + 1).is_member(id));
         let next_start = self.stabilization_at_or_after(stable_from, start + 1, id);
         self.stabilization_starts_request(id, next_start);
+        self.completed_stabilization_improves_bound(stable_from, from, start, next_start, id, bound);
+        next_start
+    }
+
+    proof fn completed_stabilization_improves_bound(
+        self, stable_from: nat, from: nat, start: nat, until: nat, id: HostID, bound: nat,
+    )
+        requires
+            self.is_valid(), self.invariant_preservation_assumptions(),
+            self.membership_stable_from(stable_from),
+            stable_from <= from <= start < until, self.trace(from).is_member(id), bound > 0,
+            self.starts_stabilization(id, start),
+            self.trace(until).host_states.index(id).pending_successor_request().is_none(),
+            exists |i: int| #[trigger] self.trace(from).is_best_succ(id, i) && i <= bound,
+        ensures
+            exists |i: int| #[trigger] self.trace(until).is_best_succ(id, i) && i < bound,
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::seq::group_seq_axioms;
+
+        self.stabilization_starts_request(id, start);
+        let initial_host = self.trace(start).host_states.index(id);
+        let query = (initial_host.successors()[0], initial_host.request_counter());
+        assert(start + 1 < until);
         let finish = self.pending_request_completion(
-            id, |host: HostState| host.pending_successor_request() == Some(query), start + 1, next_start,
+            id, |host: HostState| host.pending_successor_request() == Some(query), start + 1, until,
         );
         let before = self.trace(finish);
         let after = self.trace(finish + 1);
@@ -442,7 +460,7 @@ impl SpecExecution {
             },
             _ => {
                 assert(false);
-                return finish + 1;
+                return;
             },
         };
         let old_host = before.host_states.index(id);
@@ -463,8 +481,7 @@ impl SpecExecution {
         };
         let index = after.first_live_successor_at_or_before(id, witness);
         assert(index < bound);
-        self.best_successor_index_at_most(stable_from, finish + 1, next_start, id, index);
-        next_start
+        self.best_successor_index_at_most(stable_from, finish + 1, until, id, index);
     }
 
     // If initially every host has at most `bound` dead hosts until the first live host

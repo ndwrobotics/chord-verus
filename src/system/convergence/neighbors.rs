@@ -87,7 +87,7 @@ impl SpecExecution {
         assert(best == 0);
     }
 
-    proof fn first_successor_stays_live(self, stable_from: nat, from: nat, at: nat, member: HostID)
+    pub(super) proof fn first_successor_stays_live(self, stable_from: nat, from: nat, at: nat, member: HostID)
         requires
             self.neighbor_repair_from(stable_from, from), from <= at, self.trace(from).is_member(member),
         ensures
@@ -129,6 +129,29 @@ impl SpecExecution {
             self.trace(at + 1).neighbors(member) != self.trace(at).neighbors(member)
                 ==> self.trace(at + 1).neighbor_error(member) < self.trace(at).neighbor_error(member),
     {
+        self.neighbor_step_effect(stable_from, from, at, member);
+        self.trace(at + 1).neighbor_error_comparison(self.trace(at), member);
+    }
+
+    pub(super) proof fn neighbor_step_effect(self, stable_from: nat, from: nat, at: nat, member: HostID)
+        requires
+            self.neighbor_repair_from(stable_from, from), from <= at,
+            self.trace(from).is_member(member),
+        ensures
+            ({
+                let before = self.trace(at);
+                let after = self.trace(at + 1);
+                let (old_successor, old_predecessor) = before.neighbors(member);
+                let (successor, predecessor) = after.neighbors(member);
+                (successor != old_successor ==> between(member, successor, old_successor))
+                    && (if predecessor == old_predecessor {
+                        after.is_member(predecessor) == before.is_member(predecessor)
+                    } else {
+                        after.is_member(predecessor)
+                            && (!before.is_member(old_predecessor) || between(old_predecessor, predecessor, member))
+                    })
+            }),
+    {
         hide(at_most_k_until_live_succ);
         hide(SpecState::is_best_succ);
         hide(SpecState::one_live_successor);
@@ -140,7 +163,7 @@ impl SpecExecution {
         let (new_successor, new_predecessor) = after.neighbors(member);
         assert(before.is_member(old_predecessor) == after.is_member(old_predecessor));
         if before.neighbors(member) == after.neighbors(member) {
-            after.neighbor_error_comparison(before, member);
+
             return;
         }
         self.first_successor_stays_live(stable_from, from, at, member);
@@ -161,7 +184,7 @@ impl SpecExecution {
             assert(self.rectify_installation_at(at).is_some());
             assert(after.is_member(new_predecessor));
         }
-        after.neighbor_error_comparison(before, member);
+
     }
 
     proof fn neighbor_error_over_time(self, stable_from: nat, from: nat, start: nat, end: nat, member: HostID)
@@ -257,6 +280,29 @@ impl SpecExecution {
         finished
     }
 
+    pub(super) proof fn all_intervals_fixed_implies_neighbors_fixed(self, from: nat)
+        requires forall |end: nat| from <= end ==> #[trigger] self.neighbors_fixed_through(from, end),
+        ensures self.neighbors_fixed_from(from),
+    {
+        assert forall |id: HostID| #[trigger] self.trace(from).is_member(id)
+            implies self.neighbors_fixed_for(id, from) by {
+            assert forall |end: nat| from <= end implies
+                #[trigger] self.trace(end).neighbors(id) == self.trace(from).neighbors(id) by {
+                assert(self.neighbors_fixed_through(from, end));
+            };
+        };
+    }
+
+    proof fn fixed_neighbors_through(self, from: nat, end: nat)
+        requires self.neighbors_fixed_from(from), from <= end,
+        ensures self.neighbors_fixed_through(from, end),
+    {
+        assert forall |t: nat, id: HostID| from <= t <= end && self.trace(from).is_member(id)
+            implies #[trigger] self.trace(t).neighbors(id) == self.trace(from).neighbors(id) by {
+            self.fixed_neighbors_at(from, t, id);
+        };
+    }
+
     pub(super) proof fn fixed_neighbors_at(self, from: nat, at: nat, member: HostID)
         requires
             self.neighbors_fixed_from(from), from <= at, self.trace(from).is_member(member),
@@ -349,22 +395,58 @@ impl SpecExecution {
                 !state.is_member(predecessor) || !between(member, predecessor, successor)
             }),
     {
-        let fixed = self.trace(fixed_from);
-        let successor = fixed.neighbors(member).0;
-        let predecessor = fixed.neighbors(successor).1;
         let start = self.stabilization_at_or_after(stable_from, fixed_from, member);
-        self.same_membership_at(stable_from, fixed_from, start);
-        assert(self.trace(start).is_member(member));
-        self.stabilization_starts_request(member, start);
-        self.fixed_neighbors_at(fixed_from, start, member);
-        let request_id = self.trace(start).host_states.index(member).request_counter();
         self.same_membership_at(stable_from, fixed_from, start + 1);
         let next_start = self.stabilization_at_or_after(stable_from, start + 1, member);
         self.stabilization_starts_request(member, next_start);
+        self.fixed_neighbors_through(fixed_from, next_start);
+        self.fixed_edge_notifies_in(stable_from, fixed_from, start, next_start, member)
+    }
 
+    pub(super) open spec fn neighbors_fixed_through(self, from: nat, end: nat) -> bool {
+        forall |t: nat, id: HostID| from <= t <= end && self.trace(from).is_member(id)
+            ==> #[trigger] self.trace(t).neighbors(id) == self.trace(from).neighbors(id)
+    }
+
+    proof fn fixed_edge_notifies_in(
+        self, stable_from: nat, fixed_from: nat, start: nat, until: nat, member: HostID,
+    ) -> (notified: nat)
+        requires
+            self.is_valid(), self.membership_stable_from(stable_from),
+            stable_from <= fixed_from <= start < until, self.neighbors_fixed_through(fixed_from, until),
+            self.trace(fixed_from).is_member(member), self.trace(fixed_from).is_best_succ(member, 0),
+            self.starts_stabilization(member, start),
+            self.trace(until).host_states.index(member).pending_successor_request().is_none(),
+            self.trace(until).host_states.index(member).pending_predecessor_request().is_none(),
+        ensures
+            fixed_from <= start <= notified < until,
+            (self.actions)(notified).sent_packet() matches Some(packet)
+                && packet.rectify_trigger().is_some()
+                && packet.endpoints() == (member, self.trace(fixed_from).neighbors(member).0),
+            ({
+                let state = self.trace(fixed_from);
+                let successor = state.neighbors(member).0;
+                let predecessor = state.neighbors(successor).1;
+                !state.is_member(predecessor) || !between(member, predecessor, successor)
+            }),
+    {
+        let fixed = self.trace(fixed_from);
+        let successor = fixed.neighbors(member).0;
+        let predecessor = fixed.neighbors(successor).1;
+        self.same_membership_at(stable_from, fixed_from, start);
+        assert(self.trace(start).is_member(member));
+        self.stabilization_starts_request(member, start);
+        assert(self.trace(start).neighbors(member) == fixed.neighbors(member));
+        let request_id = self.trace(start).host_states.index(member).request_counter();
+        assert(start + 1 < until) by {
+            if start + 1 == until {
+                assert(self.trace(until).host_states.index(member).pending_successor_request()
+                    == Some((successor, request_id)));
+            }
+        };
         // The next start witnesses completion of both queries from this stabilization.
         let pending = |host: HostState| host.pending_successor_request() == Some((successor, request_id));
-        let finish = self.pending_request_completion(member, pending, start + 1, next_start);
+        let finish = self.pending_request_completion(member, pending, start + 1, until);
         self.same_membership_at(stable_from, fixed_from, finish);
         self.same_membership_at(stable_from, fixed_from, finish + 1);
         assert(self.trace(finish).is_member(member) && self.trace(finish + 1).is_member(member));
@@ -379,7 +461,7 @@ impl SpecExecution {
         let reply = action.received_packet().unwrap();
         assert(action == HostAction::HandlePacket { packet: reply });
         let reply_at = self.query_reply_origin(start, finish, member, successor, request_id, reply);
-        self.fixed_neighbors_at(fixed_from, reply_at, successor);
+        assert(self.trace(reply_at).neighbors(successor) == fixed.neighbors(successor));
         assert(reply.message() matches Message::StabilizeFromSuccessorReply { prdc, .. } && prdc == predecessor);
         new.successor_reply_continues_stabilization(&before.index(member), before, reply, sent);
         if !between(member, predecessor, successor) {
@@ -388,9 +470,9 @@ impl SpecExecution {
         } else {
             let pending = |host: HostState| host.pending_predecessor_request() == Some(predecessor);
             assert(new.pending_predecessor_request() == Some(predecessor));
-            assert(self.trace(next_start).host_states.index(member).pending_predecessor_request().is_none());
-            assert(finish + 1 < next_start);
-            let probe = self.pending_request_completion(member, pending, finish + 1, next_start);
+            assert(self.trace(until).host_states.index(member).pending_predecessor_request().is_none());
+            assert(finish + 1 < until);
+            let probe = self.pending_request_completion(member, pending, finish + 1, until);
             self.same_membership_at(stable_from, fixed_from, probe);
             self.same_membership_at(stable_from, fixed_from, probe + 1);
             assert(self.trace(probe).is_member(member) && self.trace(probe + 1).is_member(member));
@@ -399,8 +481,8 @@ impl SpecExecution {
             self.trace(probe + 1).host_states.index(member).completed_predecessor_request_effect(
                 &before.index(member), before, action, sent, predecessor,
             );
-            self.fixed_neighbors_at(fixed_from, probe, member);
-            self.fixed_neighbors_at(fixed_from, probe + 1, member);
+            assert(self.trace(probe).neighbors(member) == fixed.neighbors(member));
+            assert(self.trace(probe + 1).neighbors(member) == fixed.neighbors(member));
             assert(predecessor != successor);
             assert(action is Timeout);
             assert(!self.trace(probe).is_member(predecessor));
@@ -427,23 +509,53 @@ impl SpecExecution {
         self.remains_live_in_stable_suffix(stable_from, notified + 1, member);
         self.remains_live_in_stable_suffix(stable_from, notified + 1, successor);
         let handled = self.fair_rectify_send_is_handled(notified, packet);
-        self.fixed_neighbors_at(fixed_from, handled, successor);
-        assert(self.valid_step_at(handled));
-        let before = self.trace(handled).host_states;
-        let sent = (self.actions)(handled).sent_packet();
-        self.trace(handled + 1).host_states.index(successor).handled_rectify_trigger_effect(
-            &before.index(successor), before, packet, sent,
-        );
-
-        // Rectification must finish before the recipient can start its next stabilization.
-        let request_id = before.index(successor).request_counter();
-        let request = (predecessor, request_id, member);
         self.same_membership_at(stable_from, fixed_from, handled + 1);
         let next_start = self.stabilization_at_or_after(stable_from, handled + 1, successor);
         self.stabilization_starts_request(successor, next_start);
+        self.fixed_neighbors_through(fixed_from, next_start);
+        self.completed_rectification_is_reciprocal(stable_from, fixed_from, notified, handled, next_start, member);
+    }
+
+    proof fn completed_rectification_is_reciprocal(
+        self, stable_from: nat, fixed_from: nat, notified: nat, handled: nat, until: nat, member: HostID,
+    )
+        requires
+            self.is_valid(), self.membership_stable_from(stable_from),
+            stable_from <= fixed_from <= notified < handled < until,
+            self.neighbors_fixed_through(fixed_from, until),
+            ({
+                let fixed = self.trace(fixed_from);
+                let successor = fixed.neighbors(member).0;
+                let predecessor = fixed.neighbors(successor).1;
+                fixed.is_member(member) && fixed.is_member(successor) && successor != member
+                    && (!fixed.is_member(predecessor) || !between(member, predecessor, successor))
+                    && self.trace(until).host_states.index(successor).pending_rectify_request().is_none()
+                    && ((self.actions)(handled) matches SystemAction::Host {
+                            id, action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
+                        } && id == successor && origin == notified && packet.rectify_trigger().is_some()
+                            && packet.endpoints() == (member, successor))
+            }),
+        ensures self.trace(fixed_from).neighbors(self.trace(fixed_from).neighbors(member).0).1 == member,
+    {
+        let fixed = self.trace(fixed_from);
+        let successor = fixed.neighbors(member).0;
+        let predecessor = fixed.neighbors(successor).1;
+        assert(self.trace(handled).neighbors(successor) == fixed.neighbors(successor));
+        assert(self.valid_step_at(handled));
+        let packet = (self.actions)(handled).sent_packet();
+        let received = if let SystemAction::Host { action: HostAction::HandlePacket { packet }, .. } = (self.actions)(handled) {
+            packet
+        } else { arbitrary() };
+        let before = self.trace(handled).host_states;
+        self.trace(handled + 1).host_states.index(successor).handled_rectify_trigger_effect(
+            &before.index(successor), before, received, packet,
+        );
+        let request_id = before.index(successor).request_counter();
+        let request = (predecessor, request_id, member);
+        assert(handled + 1 < until);
         let pending = |host: HostState| host.pending_rectify_request() == Some(request);
-        assert(!pending(self.trace(next_start).host_states.index(successor)));
-        let finish = self.pending_request_completion(successor, pending, handled + 1, next_start);
+        assert(!pending(self.trace(until).host_states.index(successor)));
+        let finish = self.pending_request_completion(successor, pending, handled + 1, until);
         self.same_membership_at(stable_from, fixed_from, finish);
         self.same_membership_at(stable_from, fixed_from, finish + 1);
         assert(self.trace(finish).is_member(successor) && self.trace(finish + 1).is_member(successor));
@@ -452,7 +564,7 @@ impl SpecExecution {
         self.trace(finish + 1).host_states.index(successor).completed_rectify_request_effect(
             &before.index(successor), before, action, sent, request,
         );
-        self.fixed_neighbors_at(fixed_from, finish + 1, successor);
+        assert(self.trace(finish + 1).neighbors(successor) == fixed.neighbors(successor));
         if !(action is Timeout) && predecessor != member {
             let reply = action.received_packet().unwrap();
             let reply_at = self.query_reply_origin(handled, finish, successor, predecessor, request_id, reply);
@@ -463,6 +575,36 @@ impl SpecExecution {
         }
         assert(self.trace(finish + 1).host_states.index(successor).predecessor() == member
             || predecessor == member);
+    }
+
+    pub(super) proof fn quiet_round_is_reciprocal(
+        self, stable_from: nat, from: nat, until: nat, member: HostID, start: nat,
+    )
+        requires
+            self.is_valid(), self.membership_stable_from(stable_from),
+            stable_from <= from <= start < until, self.neighbors_fixed_through(from, until),
+            self.trace(from).is_member(member), self.trace(from).is_best_succ(member, 0),
+            self.trace(from).neighbors(member).0 != member,
+            self.starts_stabilization(member, start),
+            self.trace(until).members_idle(),
+            forall |edge: nat| from <= edge < until
+                && (#[trigger] (self.actions)(edge).sent_packet() matches Some(packet)
+                    && self.trace(edge + 1).is_member(packet.dst))
+                ==> edge + 1 < until && self.dispatches_send(edge + 1, edge),
+        ensures self.trace(from).neighbors(self.trace(from).neighbors(member).0).1 == member,
+    {
+        let fixed = self.trace(from);
+        let successor = fixed.neighbors(member).0;
+        self.same_membership_at(stable_from, from, until);
+        self.same_membership_at(stable_from, from, start);
+        assert(self.trace(until).is_member(member) && self.trace(until).is_member(successor));
+        self.trace(until).host_states.index(member).idle_has_no_pending_queries();
+        self.trace(until).host_states.index(successor).idle_has_no_pending_queries();
+        let notified = self.fixed_edge_notifies_in(stable_from, from, start, until, member);
+        let packet = (self.actions)(notified).sent_packet().unwrap();
+        self.same_membership_at(stable_from, from, notified + 1);
+        let handled = self.rectify_dispatch_was_handled(notified, notified + 1, packet);
+        self.completed_rectification_is_reciprocal(stable_from, from, notified, handled, until, member);
     }
 
     pub(super) proof fn fixed_neighbors_are_reciprocal(self, stable_from: nat, from: nat)

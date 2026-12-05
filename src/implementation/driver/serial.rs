@@ -101,8 +101,8 @@ impl Driver {
         }
     }
 
-    pub(in crate::implementation) closed spec fn idle(&self) -> bool {
-        pending_only(self.model(), None)
+    pub(in crate::implementation) open spec fn idle(&self) -> bool {
+        self.model().members_idle()
     }
 
     pub(in crate::implementation) open spec fn counter_capacity(&self, budget: nat) -> bool {
@@ -194,6 +194,7 @@ impl Driver {
             !matches!(result, Ok(Outcome::Applied { .. })) ==> self.model() == before.model(),
         ensures
             self.model().maintenance_safe(), self.counter_capacity((budget - 1) as nat),
+            self.model().host_states.dom() == before.model().host_states.dom(),
             result is Ok,
             forall |member: HostID| #[trigger] self.model().is_member(member) ==>
                 self.model().host_states.index(member).next_request_id
@@ -342,6 +343,7 @@ impl Driver {
         ensures
             final(self).valid_provenance(), final(self).model().maintenance_safe(),
             final(self).model().same_membership(old(self).model()),
+            final(self).model().host_states.dom() == old(self).model().host_states.dom(),
             final(self).extends_execution(old(self)),
             ({
                 let (rank, used) = progress.1@;
@@ -368,6 +370,11 @@ impl Driver {
                     <= old(self).model().host_states.index(peer).next_request_id + progress.1@.1,
             final(self).actions().last().sent_packet().is_some() == progress.0.is_some(),
             progress.1@.1 == 2 ==> final(self).actions()[old(self).actions().len() as int] == SystemAction::Stutter,
+            forall |edge: int| old(self).actions().len() <= edge < final(self).actions().len()
+                ==> match #[trigger] final(self).actions()[edge].received_origin() {
+                    Some(origin) => origin + 1 == edge,
+                    None => true,
+                },
             forall |t: int| old(self).actions().len() < t < final(self).execution().states.len() ==>
                 #[trigger] final(self).execution().states[t].same_membership(final(self).model()),
     {
@@ -438,6 +445,9 @@ impl Driver {
                     assert(before.duplicate_notification(id, event));
                 }
                 assert(self.actions().last().dispatches_send(before.send_origins()[index as int]));
+            } else {
+                assert(self.actions().last() == SystemAction::Stutter
+                    || self.actions().last() matches SystemAction::Host { received_from: None, .. });
             }
             rank = self.serial_advance(&prior, old_packet, first_live, id, event, output);
             if let Some(new_index) = sent {
@@ -454,6 +464,20 @@ impl Driver {
             assert(self.actions().take(before.actions().len() as int) =~= before.actions());
             assert(1 <= used <= 2 && used <= budget);
             assert(self.actions().len() == before.actions().len() + used);
+            assert forall |edge: int| before.actions().len() <= edge < self.actions().len()
+                implies match #[trigger] self.actions()[edge].received_origin() {
+                    Some(origin) => origin + 1 == edge,
+                    None => true,
+                } by {
+                if live {
+                    assert(edge == self.actions().len() - 1);
+                    assert(self.actions()[edge].dispatches_send(before.send_origins()[index as int]));
+                } else if edge == before.actions().len() {
+                    assert(self.actions()[edge] == transition_before.actions().last());
+                } else {
+                    assert(self.actions()[edge] == self.actions().last());
+                }
+            };
             assert(self.counter_capacity((budget - used) as nat));
             assert forall |t: int| before.actions().len() < t < self.execution().states.len()
                 implies #[trigger] self.execution().states[t].same_membership(self.model()) by {
@@ -484,6 +508,7 @@ impl Driver {
         ensures
             final(self).valid_provenance(), final(self).model().maintenance_safe(), final(self).idle(),
             final(self).model().same_membership(old(self).model()),
+            final(self).model().host_states.dom() == old(self).model().host_states.dom(),
             final(self).extends_execution(old(self)),
             final(self).actions().take(old(self).actions().len() as int) == old(self).actions(),
             old(self).actions().len() < final(self).actions().len() <= old(self).actions().len() + TURN_BUDGET,
@@ -491,6 +516,9 @@ impl Driver {
             live_sends_served(final(self).actions(), final(self).model(),
                 old(self).actions().len(), final(self).actions().len()),
             final(self).execution().serves_live_sends(old(self).actions().len(), final(self).actions().len()),
+            final(self).execution().serial_dispatches(old(self).actions().len(), final(self).actions().len()),
+            forall |t: int| old(self).actions().len() <= t < final(self).execution().states.len() ==>
+                #[trigger] final(self).execution().states[t].same_membership(old(self).model()),
             forall |peer: HostID| #[trigger] final(self).model().is_member(peer) ==>
                 final(self).model().host_states.index(peer).next_request_id
                     <= old(self).model().host_states.index(peer).next_request_id + TURN_BUDGET,
@@ -525,6 +553,7 @@ impl Driver {
                 before == *old(self),
                 self.valid_provenance(), self.model().maintenance_safe(),
                 self.model().same_membership(before.model()), self.serial_ready(index, first_live),
+                self.model().host_states.dom() == before.model().host_states.dom(),
                 self.extends_execution(&before),
                 index < self.sent_packets().len(),
                 0 < remaining(self.sent_packets()[index as int].model(), first_live) <= budget,
@@ -534,6 +563,7 @@ impl Driver {
                 self.actions().take(before.actions().len() as int) == before.actions(),
                 self.actions()[before.actions().len() as int].starts_stabilization(id),
                 live_sends_served(self.actions(), self.model(), before.actions().len(), (self.actions().len() - 1) as nat),
+                self.execution().serial_dispatches(before.actions().len(), self.actions().len()),
                 forall |t: int| before.actions().len() <= t < self.execution().states.len() ==>
                     #[trigger] self.execution().states[t].same_membership(self.model()),
                 forall |peer: HostID| #[trigger] self.model().is_member(peer) ==>
@@ -552,6 +582,17 @@ impl Driver {
                 assert(self.actions()[before.actions().len() as int] == prior.actions()[before.actions().len() as int]);
                 assert(self.actions().len() + budget - used == before.actions().len() + TURN_BUDGET);
                 assert(self.actions().take(before.actions().len() as int) =~= before.actions());
+                assert forall |edge: int| before.actions().len() <= edge < self.actions().len()
+                    implies match #[trigger] self.actions()[edge].received_origin() {
+                        Some(origin) => before.actions().len() <= origin && origin + 1 == edge,
+                        None => true,
+                    } by {
+                    if edge < prior.actions().len() {
+                        assert(self.actions()[edge] == prior.actions()[edge]);
+                    } else {
+                        assert(before.actions().len() < prior.actions().len());
+                    }
+                };
                 assert forall |peer: HostID| #[trigger] self.model().is_member(peer) implies
                     self.model().host_states.index(peer).next_request_id + budget - used
                         <= before.model().host_states.index(peer).next_request_id + TURN_BUDGET by {
@@ -602,6 +643,10 @@ impl Driver {
                     assert(before.actions().len() < self.actions().len() <= before.actions().len() + TURN_BUDGET);
                     assert(self.actions()[before.actions().len() as int].starts_stabilization(id));
                     assert(live_sends_served(self.actions(), self.model(), before.actions().len(), self.actions().len()));
+                    assert forall |t: int| before.actions().len() <= t < self.execution().states.len()
+                        implies #[trigger] self.execution().states[t].same_membership(before.model()) by {
+                        self.execution().states[t].chain_same_membership(self.model(), before.model());
+                    };
                     return;
                 },
             }

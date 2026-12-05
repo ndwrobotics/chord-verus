@@ -1,11 +1,15 @@
 //! Serialized rounds with membership changes between scheduler calls.
 
 use super::{Runner, BOOTSTRAP_SIZE, HostID};
-use crate::implementation::driver::Driver;
+use crate::{implementation::driver::Driver, system::MaintenanceRounds};
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::{hosts::HostAction, implementation::driver::serial::TURN_BUDGET, system::{FiniteExecution, SystemAction}};
+use crate::{
+    hosts::HostAction,
+    implementation::driver::serial::TURN_BUDGET,
+    system::{repair_round_bound, FiniteExecution, SystemAction},
+};
 
 verus! {
 
@@ -52,9 +56,31 @@ impl MembershipRunner {
         self.driver.counter_capacity((self.driver.registered_count() * TURN_BUDGET) as nat)
     }
 
+    pub(crate) open spec fn round_cost(&self) -> nat {
+        (self.execution().states.last().host_states.dom().len() * TURN_BUDGET) as nat
+    }
+
+    pub(crate) open spec fn minimum_recovery_rounds(&self) -> nat {
+        repair_round_bound(self.execution().states.last().host_states.dom().len())
+    }
+
+    /// Counter headroom and an indexable storage budget for the entire run.
+    /// The caller supplies storage for the packet history and trigger tables.
+    pub(crate) open spec fn recovery_capacity(&self, rounds: nat) -> bool {
+        let state = self.execution().states.last();
+        let budget = (rounds * self.round_cost()) as nat;
+        self.execution().actions.len() + budget <= isize::MAX
+            && (forall |id: HostID| #[trigger] state.is_member(id) ==>
+                state.host_states.index(id).next_request_id + budget <= u64::MAX)
+    }
+
     pub(crate) fn new(predecessors: [HostID; BOOTSTRAP_SIZE]) -> (runner: Self)
         requires forall |i: int| 0 <= i < BOOTSTRAP_SIZE ==> (#[trigger] predecessors@[i]).well_formed(),
-        ensures runner.ready(), runner.execution().actions.len() == 0,
+        ensures
+            runner.ready(), runner.execution().actions.len() == 0,
+            runner.execution().states.last().host_states.dom().len() == BOOTSTRAP_SIZE,
+            forall |id: HostID| #[trigger] runner.execution().states.last().is_member(id) ==>
+                runner.execution().states.last().host_states.index(id).next_request_id == 0,
     {
         let bootstrap = Runner::with_predecessors(predecessors);
         let runner = Self { driver: bootstrap.driver };
@@ -108,6 +134,7 @@ impl MembershipRunner {
         requires old(self).ready(),
         ensures
             final(self).ready(), completed == old(self).round_capacity(),
+            old(self).execution().states.last().is_ideal() ==> final(self).execution().states.last().is_ideal(),
             if completed {
                 final(self).execution().actions.take(old(self).execution().actions.len() as int)
                     == old(self).execution().actions
@@ -117,6 +144,21 @@ impl MembershipRunner {
                     && final(self).execution().starts_members_in(
                         old(self).execution().actions.len(), final(self).execution().actions.len(),
                     )
+                    && final(self).execution().stable_between(
+                        old(self).execution().actions.len(), final(self).execution().actions.len(),
+                    )
+                    && final(self).execution().serial_dispatches(
+                        old(self).execution().actions.len(), final(self).execution().actions.len(),
+                    )
+                    && final(self).execution().drains_live_sends(
+                        old(self).execution().actions.len(), final(self).execution().actions.len(),
+                    )
+                    && final(self).round_cost() == old(self).round_cost()
+                    && final(self).execution().actions.len()
+                        <= old(self).execution().actions.len() + old(self).round_cost()
+                    && (forall |id: HostID| #[trigger] final(self).execution().states.last().is_member(id) ==>
+                        final(self).execution().states.last().host_states.index(id).next_request_id
+                            <= old(self).execution().states.last().host_states.index(id).next_request_id + old(self).round_cost())
             } else { final(self).execution() == old(self).execution() },
     {
         let ghost start = self.driver;
@@ -135,6 +177,13 @@ impl MembershipRunner {
                 old(self).round_capacity(),
                 self.ready(), self.driver.extends_execution(&start),
                 self.driver.model().same_membership(start.model()),
+                self.driver.model().host_states.dom() == start.model().host_states.dom(),
+                self.execution().stable_between(start.actions().len(), self.execution().actions.len()),
+                self.execution().serial_dispatches(start.actions().len(), self.execution().actions.len()),
+                self.execution().actions.len() <= start.actions().len() + index * TURN_BUDGET,
+                forall |id: HostID| #[trigger] self.driver.model().is_member(id) ==>
+                    self.driver.model().host_states.index(id).next_request_id
+                        <= start.model().host_states.index(id).next_request_id + index * TURN_BUDGET,
                 forall |id: HostID| #[trigger] start.model().host_states.contains_key(id) == keys@.contains(id.value),
                 self.driver.counter_capacity(((keys@.len() - index) * TURN_BUDGET) as nat),
                 forall |i: int| 0 <= i < index && #[trigger] start.model().is_member(HostID { value: keys@[i] }) ==> ({
@@ -160,6 +209,29 @@ impl MembershipRunner {
                     self.driver.carry_service(before, self.driver.actions().len());
                     self.driver.chain_execution(before, start);
                     self.driver.model().chain_same_membership(before.model(), start.model());
+                    let trace = self.execution();
+                    let last = before.execution();
+                    let from = start.actions().len();
+                    let mid = last.actions.len();
+                    assert(trace.states[from as int] == last.states[from as int]);
+                    assert(last.states[mid as int] == before.model());
+                    assert forall |t: int| from <= t <= trace.actions.len() implies
+                        #[trigger] trace.states[t].same_membership(trace.states[from as int]) by {
+                        if t <= mid {
+                            assert(trace.states[t] == last.states[t]);
+                        } else {
+                            trace.states[t].chain_same_membership(before.model(), trace.states[from as int]);
+                        }
+                    };
+                    assert forall |edge: int| from <= edge < trace.actions.len() implies
+                        match #[trigger] trace.actions[edge].received_origin() {
+                            Some(origin) => from <= origin && origin + 1 == edge,
+                            None => true,
+                        } by {
+                        if edge < mid {
+                            assert(trace.actions[edge] == last.actions[edge]);
+                        }
+                    };
                     assert forall |i: int| 0 <= i <= index
                         && #[trigger] start.model().is_member(HostID { value: keys@[i] }) implies ({
                         let key = keys@[i];
@@ -174,7 +246,9 @@ impl MembershipRunner {
                     };
                     assert forall |peer: HostID| #[trigger] self.driver.model().is_member(peer) implies
                         self.driver.model().host_states.index(peer).next_request_id
-                            + (keys@.len() - index - 1) * TURN_BUDGET <= u64::MAX by {
+                            + (keys@.len() - index - 1) * TURN_BUDGET <= u64::MAX
+                        && self.driver.model().host_states.index(peer).next_request_id
+                            <= start.model().host_states.index(peer).next_request_id + (index + 1) * TURN_BUDGET by {
                         assert(before.model().is_member(peer));
                     };
                 }
@@ -195,6 +269,8 @@ impl MembershipRunner {
             broadcast use vstd::seq::group_seq_axioms;
             let trace = self.execution();
             let begin = start.actions().len();
+            start.registered_count_matches_model();
+            self.driver.registered_count_matches_model();
             assert(start.execution().states[begin as int] == start.model());
             assert(trace.states[begin as int] == start.model());
             assert forall |id: HostID| #[trigger] trace.states[begin as int].is_member(id) implies
@@ -209,8 +285,91 @@ impl MembershipRunner {
             let member = start.model().maintenance_has_member();
             assert(exists |edge: int| begin <= edge < trace.actions.len()
                 && #[trigger] trace.actions[edge].starts_stabilization(member));
+            if start.model().is_ideal() {
+                trace.ideal_survives_serial_round(begin);
+            }
         }
         true
+    }
+
+    /// Execute a complete stable suffix from the current round boundary.
+    /// The returned ghost certificate records the boundaries and the actual execution.
+    pub(crate) fn run_until_ideal(&mut self, rounds: usize) -> (certificate: Ghost<MaintenanceRounds>)
+        requires
+            old(self).ready(), rounds >= old(self).minimum_recovery_rounds(),
+            old(self).recovery_capacity(rounds as nat),
+        ensures
+            final(self).ready(), final(self).execution().states.last().is_ideal(),
+            certificate@.trace == final(self).execution(),
+            certificate@.certifies(old(self).execution().actions.len(), rounds as nat),
+            certificate@.ideal_from_boundary(old(self).minimum_recovery_rounds(), rounds as nat),
+            final(self).execution().actions.take(old(self).execution().actions.len() as int)
+                == old(self).execution().actions,
+            final(self).execution().states.take(old(self).execution().states.len() as int)
+                == old(self).execution().states,
+            final(self).execution().actions.len()
+                <= old(self).execution().actions.len() + rounds * old(self).round_cost(),
+    {
+        let ghost initial = self.execution();
+        let ghost begin = initial.actions.len();
+        let ghost cost = self.round_cost();
+        let ghost mut certificate = MaintenanceRounds::initial(initial);
+        let mut done = 0;
+        while done < rounds
+            invariant
+                self.ready(), done <= rounds, initial == old(self).execution(),
+                begin == initial.actions.len(), cost == self.round_cost(),
+                rounds >= old(self).minimum_recovery_rounds(),
+                certificate.trace == self.execution(), certificate.certifies(begin, done as nat),
+                self.driver.counter_capacity(((rounds - done) * cost) as nat),
+                self.execution().actions.len() + (rounds - done) * cost <= isize::MAX,
+                begin <= self.execution().actions.len(),
+                initial.states.len() <= self.execution().states.len(),
+                self.execution().actions.len() <= begin + done * cost,
+                self.execution().actions.take(begin as int) == initial.actions,
+                self.execution().states.take(initial.states.len() as int) == initial.states,
+            decreases rounds - done,
+        {
+            let ghost prior = self.execution();
+            proof {
+                assert((rounds - done) * cost >= cost) by (nonlinear_arith)
+                    requires done < rounds;
+                self.driver.registered_count_matches_model();
+                assert(self.round_capacity());
+            }
+            let _completed = self.run_round();
+            assert(_completed);
+            proof {
+                broadcast use vstd::seq::group_seq_axioms;
+                certificate = certificate.extend(self.execution(), begin, done as nat);
+                assert(self.execution().actions.take(begin as int) =~= initial.actions);
+                assert(self.execution().states.take(prior.states.len() as int) == prior.states);
+                assert(prior.states.take(initial.states.len() as int) == initial.states);
+                assert(self.execution().states.take(initial.states.len() as int) =~= initial.states) by {
+                    assert forall |t: int| 0 <= t < initial.states.len() implies
+                        #[trigger] self.execution().states[t] == initial.states[t] by {
+                        assert(t < prior.states.len());
+                    };
+                };
+                assert((rounds - done) * cost == (rounds - done - 1) * cost + cost) by (nonlinear_arith);
+                assert((done + 1) * cost == done * cost + cost) by (nonlinear_arith);
+                assert forall |id: HostID| #[trigger] self.driver.model().is_member(id) implies
+                    self.driver.model().host_states.index(id).next_request_id + (rounds - done - 1) * cost <= u64::MAX by {
+                    let at = prior.actions.len();
+                    assert(self.execution().states[at as int] == prior.states.last());
+                    assert(self.execution().states.last().same_membership(prior.states.last()));
+                    assert(prior.states.last().is_member(id));
+                };
+            }
+            done += 1;
+        }
+        proof {
+            broadcast use vstd::seq::group_seq_axioms;
+            assert(initial.states[begin as int] == initial.states.last());
+            assert(certificate.trace.states[begin as int] == initial.states.last());
+            certificate.converges(begin, rounds as nat);
+        }
+        Ghost(certificate)
     }
 }
 
@@ -219,6 +378,18 @@ impl MembershipRunner {
 #[cfg(test)]
 mod tests {
     use super::{HostID, MembershipEvent, MembershipRunner};
+
+    fn check_ring(runner: &MembershipRunner, ring: &[HostID]) {
+        for (index, id) in ring.iter().enumerate() {
+            let host = runner.driver.host(*id).unwrap();
+            assert!(host.is_live);
+            for offset in 1..=crate::hosts::R {
+                assert_eq!(host.successors[offset - 1].value, ring[(index + offset) % ring.len()].value);
+            }
+            assert_eq!(host.predecessor.value, ring[(index + ring.len() - 1) % ring.len()].value);
+            assert!(host.pending_request.is_none());
+        }
+    }
 
     #[test]
     fn join_failure_and_rejoin_preserve_maintenance() {
@@ -234,9 +405,10 @@ mod tests {
         // Existing lists can still skip 7. Four registered survivors alone are insufficient.
         assert!(!runner.change_membership(MembershipEvent::Fail { id: a }));
 
-        for _ in 0..4 {
-            assert!(runner.run_round());
-        }
+        // Five registered keys give a 60-round recovery budget, including when one is dead.
+        runner.run_until_ideal(60);
+        let ring = [a, b, c, d, joining];
+        check_ring(&runner, &ring);
         let before = runner.driver.host(a).unwrap().next_request_id;
         assert!(before > 0);
         assert!(runner.change_membership(MembershipEvent::Fail { id: a }));
@@ -245,21 +417,16 @@ mod tests {
         assert_eq!(failed.next_request_id, before);
         assert!(failed.pending_request.is_none());
 
-        for _ in 0..4 {
-            assert!(runner.run_round());
-        }
+        runner.run_until_ideal(60);
+        check_ring(&runner, &ring[1..]);
         assert!(runner.change_membership(MembershipEvent::Join { id: a, contact: joining }));
         assert_eq!(runner.driver.host(a).unwrap().next_request_id, before);
-        for _ in 0..4 {
-            assert!(runner.run_round());
-        }
+        runner.run_until_ideal(60);
 
-        for (id, neighbor) in [(a, b), (b, c), (c, d), (d, joining), (joining, a)] {
-            let host = runner.driver.host(id).unwrap();
-            assert!(host.is_live);
-            assert_eq!(host.successors[0].value, neighbor.value);
-            assert_eq!(runner.driver.host(neighbor).unwrap().predecessor.value, id.value);
-            assert!(host.pending_request.is_none());
+        check_ring(&runner, &ring);
+        for _ in 0..2 {
+            assert!(runner.run_round());
+            check_ring(&runner, &ring);
         }
     }
 }

@@ -14,6 +14,26 @@ pub(crate) ghost struct FiniteExecution {
 }
 
 impl FiniteExecution {
+    pub(crate) open spec fn stable_between(self, start: nat, end: nat) -> bool {
+        forall |t: int| start <= t <= end ==>
+            #[trigger] self.states[t].same_membership(self.states[start as int])
+    }
+
+    pub(crate) open spec fn drains_live_sends(self, start: nat, end: nat) -> bool {
+        forall |edge: int| start <= edge < end
+            && (#[trigger] self.actions[edge].sent_packet() matches Some(packet)
+                && self.states[edge + 1].is_member(packet.dst))
+            ==> edge + 1 < end && self.actions[edge + 1].dispatches_send(edge as nat)
+    }
+
+    /// A drained exchange consumes only its own sends, on the next edge.
+    pub(crate) open spec fn serial_dispatches(self, start: nat, end: nat) -> bool {
+        forall |edge: int| start <= edge < end ==> match #[trigger] self.actions[edge].received_origin() {
+            Some(origin) => start <= origin && origin + 1 == edge,
+            None => true,
+        }
+    }
+
     /// Each send to a recipient live in its post-state has a next-edge dispatch.
     pub(crate) open spec fn serves_live_sends(self, start: nat, end: nat) -> bool {
         forall |edge: int| start <= edge < end

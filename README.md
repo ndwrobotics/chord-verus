@@ -25,10 +25,11 @@ A Verus model of Chord ring maintenance, written in Rust.
   `OrderedSuccessorLists` for fixed-length lists, and implies `AtLeastOneRing`,
   `AtMostOneRing`, `OrderedRing`, and `ConnectedAppendages`.
   [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
-- Verus checks initialization from `SpecState::init` and preservation for
-  non-join steps when list-changing stabilization replies carry the current
-  successor list of a live peer. Preservation for joins and unrestricted
-  stabilization replies remains open. [Preservation proof](src/system/preservation.rs) ·
+- Verus checks initialization from `SpecState::init`, preservation for joins
+  with valid registered keys, and preservation for non-join steps when
+  list-changing stabilization replies carry the current successor list of a
+  live peer. Preservation for unrestricted stabilization replies remains open.
+  [Preservation proof](src/system/preservation.rs) ·
   [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
 - Verus checks that each rectify trigger is handled at most once and that,
   after membership stabilizes, eventually every predecessor installed by
@@ -68,11 +69,15 @@ A Verus model of Chord ring maintenance, written in Rust.
   in each round.
 - The [membership-aware runner](src/implementation/runner/membership.rs)
   handles registration, join, and guarded failure between serial rounds.
-  The [join proof](src/system/preservation.rs) discharges join preservation
-  in the convergence theorem. Rounds supply next-edge dispatch for sends
-  to live recipients and a stabilization start for each live member.
-  Compatible prefixes with completed rounds arbitrarily late supply fairness
-  for the [convergence proof after membership stabilizes](src/system/convergence/membership.rs).
+  Rounds supply next-edge dispatch for sends to live recipients and a
+  stabilization start for each live member. After the last membership change,
+  `MembershipRunner::run_until_ideal` certifies an ideal ring within
+  `n(2n + 1) + 2(R - 1) + 1` rounds, where `n` counts registered positions,
+  including dead hosts. The caller supplies counter and storage capacity for
+  the run. Later completed rounds preserve idealness while membership remains
+  fixed. [Bounded convergence proof](src/system/convergence/bounded.rs) ·
+  [Project assumptions](ASSUMPTIONS.md) ·
+  [Abstract convergence after membership stabilizes](src/system/convergence/membership.rs)
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

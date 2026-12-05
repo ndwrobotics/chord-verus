@@ -10,8 +10,10 @@
   principals. If `0` is awaiting a stabilization reply from `5`, a matching
   reply already in the network with snapshot `[6,7,10]` makes `0` install
   `[5,6,7]`, violating `OneLiveSuccessor`. This witnesses a step from an
-  invariant-satisfying state. Reachability of that state from initialization
-  is a separate obligation.
+  invariant-satisfying state. The membership runner drains its exchanges
+  before joining or failing a member and dispatches current replies on their
+  next edge, which rules out this execution under that scheduler. Reachability
+  of the state under unrestricted scheduling remains open.
   [Preservation proof](src/system/preservation.rs) · [Reply handling](src/hosts.rs)
 - [ ] Explore keeping only the highest accepted `RectifyTrigger` ID per sender
   in `HostState`. Preserve the recorded IDs across failure and rejoin. A lower

@@ -11,9 +11,35 @@ use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 
+proof fn model_key_count(keys: Set<u64>)
+    ensures keys.map_by(|value: u64| HostID { value }, |id: HostID| id.value).len() == keys.len(),
+    decreases keys.len(),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    broadcast use Set::lemma_map_by_contains;
+    let fwd = |value: u64| HostID { value };
+    let rev = |id: HostID| id.value;
+    if keys.len() == 0 {
+        keys.lemma_len0_is_empty();
+        assert(keys.map_by(fwd, rev) =~= Set::empty());
+    } else {
+        let key = keys.choose();
+        let rest = keys.remove(key);
+        model_key_count(rest);
+        assert(keys.map_by(fwd, rev) =~= rest.map_by(fwd, rev).insert(fwd(key)));
+        assert(!rest.map_by(fwd, rev).contains(fwd(key)));
+    }
+}
+
 impl Driver {
     pub(in crate::implementation) closed spec fn registered_count(&self) -> nat {
         self.hosts@.len()
+    }
+
+    pub(in crate::implementation) proof fn registered_count_matches_model(&self)
+        ensures self.registered_count() == self.model().host_states.dom().len(),
+    {
+        model_key_count(self.hosts@.dom());
     }
 
     pub(in crate::implementation) fn registered_keys(&self) -> (keys: Vec<u64>)

@@ -12,7 +12,7 @@ verus! {
 impl SpecState {
     // Compare against the successor chain in the fixed ring, which is independent
     // of the lists being repaired.
-    spec fn has_successor_prefix(self, ring: Self, member: HostID, length: nat) -> bool {
+    pub(super) open spec fn has_successor_prefix(self, ring: Self, member: HostID, length: nat) -> bool {
         let list = self.host_states.index(member).successors();
         forall |i: int| 0 <= i < length ==> {
             let entry = #[trigger] list[i];
@@ -20,13 +20,13 @@ impl SpecState {
         }
     }
 
-    proof fn first_descendant_is_best_successor(self, member: HostID)
+    pub(super) proof fn first_descendant_is_best_successor(self, member: HostID)
         ensures self.best_descendant(member, 1) == self.best_succ(member),
     {
         reveal_with_fuel(SpecState::best_descendant, 2);
     }
 
-    proof fn full_successor_prefixes_are_ideal(self, ring: Self)
+    pub(super) proof fn full_successor_prefixes_are_ideal(self, ring: Self)
         requires
             forall |member: HostID| #[trigger] self.is_member(member) == ring.is_member(member),
             forall |member: HostID| self.is_member(member)
@@ -72,19 +72,19 @@ impl SpecState {
 }
 
 impl SpecExecution {
-    spec fn live_successors_fixed_from(self, from: nat) -> bool {
+    pub(super) open spec fn live_successors_fixed_from(self, from: nat) -> bool {
         self.membership_stable_from(from) && self.neighbors_fixed_from(from)
             && at_most_k_until_live_succ(from, 0, self)
     }
 
-    spec fn successor_prefixes_from(self, fixed_from: nat, from: nat, length: nat) -> bool {
+    pub(super) open spec fn successor_prefixes_from(self, fixed_from: nat, from: nat, length: nat) -> bool {
         let ring = self.trace(fixed_from);
         forall |at: nat, member: HostID| from <= at && #[trigger] self.trace(at).is_member(member)
             ==> self.trace(at).has_successor_prefix(ring, member, length)
     }
 
     // Prepending the fixed head makes the copied prefix one entry longer.
-    proof fn copy_extends_successor_prefix(
+    pub(super) proof fn copy_extends_successor_prefix(
         self, fixed_from: nat, before: SpecState, after: SpecState, member: HostID, length: nat,
     )
         requires
@@ -134,21 +134,36 @@ impl SpecExecution {
             from <= refreshed,
             self.trace(refreshed).has_successor_prefix(self.trace(fixed_from), member, length),
     {
-        let ring = self.trace(fixed_from);
-        let successor = ring.neighbors(member).0;
-        self.live_first_is_best(fixed_from, member);
         self.same_membership_at(fixed_from, fixed_from, from);
         let start = self.stabilization_at_or_after(fixed_from, from, member);
-        self.same_membership_at(fixed_from, fixed_from, start);
-        self.stabilization_starts_request(member, start);
-        self.fixed_neighbors_at(fixed_from, start, member);
-        let request_id = self.trace(start).host_states.index(member).request_counter();
         self.same_membership_at(fixed_from, fixed_from, start + 1);
         let next_start = self.stabilization_at_or_after(fixed_from, start + 1, member);
         self.stabilization_starts_request(member, next_start);
+        self.completed_refresh_extends_prefix(fixed_from, from, start, next_start, member, length)
+    }
 
+    pub(super) proof fn completed_refresh_extends_prefix(
+        self, fixed_from: nat, from: nat, start: nat, until: nat, member: HostID, length: nat,
+    ) -> (refreshed: nat)
+        requires
+            self.is_valid(), self.live_successors_fixed_from(fixed_from),
+            fixed_from <= from <= start < until, self.trace(fixed_from).is_member(member),
+            self.starts_stabilization(member, start), 1 < length <= R,
+            self.trace(until).host_states.index(member).pending_successor_request().is_none(),
+            self.successor_prefixes_from(fixed_from, from, (length - 1) as nat),
+        ensures
+            from <= refreshed <= until,
+            self.trace(refreshed).has_successor_prefix(self.trace(fixed_from), member, length),
+    {
+        let ring = self.trace(fixed_from);
+        let successor = ring.neighbors(member).0;
+        self.live_first_is_best(fixed_from, member);
+        self.stabilization_starts_request(member, start);
+        self.fixed_neighbors_at(fixed_from, start, member);
+        let request_id = self.trace(start).host_states.index(member).request_counter();
+        assert(start + 1 < until);
         let pending = |host: HostState| host.pending_successor_request() == Some((successor, request_id));
-        let finish = self.pending_request_completion(member, pending, start + 1, next_start);
+        let finish = self.pending_request_completion(member, pending, start + 1, until);
         let before = self.trace(finish);
         let after = self.trace(finish + 1);
         self.same_membership_at(fixed_from, fixed_from, finish);
@@ -172,7 +187,7 @@ impl SpecExecution {
         finish + 1
     }
 
-    proof fn successor_prefix_survives(
+    pub(super) proof fn successor_prefix_survives(
         self, fixed_from: nat, round_start: nat, from: nat, until: nat, member: HostID, length: nat,
     )
         requires

@@ -21,9 +21,16 @@ impl SpecState {
 
     pub(crate) proof fn initial_maintenance_is_safe(self)
         requires self.init(),
-        ensures self.maintenance_safe(),
+        ensures
+            self.maintenance_safe(), self.host_states.dom().len() == R + 1,
+            forall |id: HostID| #[trigger] self.is_member(id) ==>
+                self.host_states.index(id).next_request_id == 0,
     {
         self.init_establishes_invariant();
+        assert forall |id: HostID| #[trigger] self.is_member(id)
+            implies self.host_states.index(id).next_request_id == 0 by {
+            assert(self.host_states.contains_key(id));
+        };
     }
 
     pub(crate) proof fn maintenance_has_member(self) -> (member: HostID)
