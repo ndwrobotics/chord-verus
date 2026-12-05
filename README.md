@@ -70,9 +70,13 @@ A Verus model of Chord ring maintenance, written in Rust.
 - The [membership-aware runner](src/implementation/runner/membership.rs)
   handles registration, join, and guarded failure between serial rounds.
   Rounds supply next-edge dispatch for sends to live recipients and a
-  stabilization start for each live member. After the last membership change,
-  `MembershipRunner::run_until_ideal` certifies an ideal ring within
-  `n(2n + 1) + 2(R - 1) + 1` rounds, where `n` counts registered positions,
+  stabilization start for each live member. For any recorded receipt in a
+  prefix from bootstrap, Verus checks that either type of stabilization reply
+  cites the immediately preceding send of the same packet and carries the
+  live sender's current successor list at receipt. The proof covers prefixes
+  with arbitrary accepted membership changes between rounds. After the last
+  membership change, `MembershipRunner::run_until_ideal` certifies an ideal
+  ring within `n(2n + 1) + 2(R - 1) + 1` rounds, where `n` counts registered positions,
   including dead hosts. The caller supplies counter and storage capacity for
   the run. Later completed rounds preserve idealness while membership remains
   fixed. [Bounded convergence proof](src/system/convergence/bounded.rs) ·

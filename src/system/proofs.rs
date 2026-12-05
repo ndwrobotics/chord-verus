@@ -17,6 +17,27 @@ proof fn bootstrap_initializes_request_state(state: SpecState, id: HostID)
 }
 
 impl SpecState {
+    /// Answering a stabilization query leaves the responder and its snapshot in sync.
+    pub(crate) proof fn sent_stabilization_reply_is_current(
+        self, before: Self, label: SystemAction, packet: Packet,
+    )
+        requires
+            self.next_with_action(before, label),
+            label.sent_packet() == Some(packet),
+            packet.stabilization_reply().is_some(),
+        ensures self.has_current_stabilization_reply(Some(packet)),
+    {
+        if let SystemAction::Host { id, action, sent, .. } = label {
+            let previous = before.host_states.index(id);
+            let responder = self.host_states.index(id);
+            assert(responder.step_with_action(&previous, before.host_states, action, sent));
+            assert(responder == previous);
+            let (sender, snapshot) = packet.stabilization_reply().unwrap();
+            assert(sender == id && responder.is_live());
+            assert(responder.successors() == snapshot);
+        }
+    }
+
     pub(crate) proof fn initial_members_are_idle(self)
         requires self.init(),
         ensures forall |id: HostID| #[trigger] self.is_member(id) ==> self.host_states.index(id).pending_request.is_none(),

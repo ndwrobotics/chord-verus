@@ -34,6 +34,68 @@ impl FiniteExecution {
         }
     }
 
+    pub(crate) proof fn extend_serial_dispatches(self, before: Self, start: nat)
+        requires
+            start <= before.actions.len() <= self.actions.len(),
+            self.actions.take(before.actions.len() as int) == before.actions,
+            before.serial_dispatches(start, before.actions.len()),
+            self.serial_dispatches(before.actions.len(), self.actions.len()),
+        ensures self.serial_dispatches(start, self.actions.len()),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+        assert forall |edge: int| start <= edge < self.actions.len() implies
+            match #[trigger] self.actions[edge].received_origin() {
+                Some(origin) => start <= origin && origin + 1 == edge,
+                None => true,
+            } by {
+            if edge < before.actions.len() {
+                assert(self.actions[edge] == before.actions[edge]);
+            }
+        };
+    }
+
+    /// A recorded stabilization reply cites the preceding send of that packet,
+    /// and the snapshot matches the live sender in the state before receipt.
+    pub(crate) open spec fn stabilization_reply_is_current_at(self, edge: nat) -> bool {
+        match self.actions[edge as int] {
+            SystemAction::Host { action, received_from, .. } => {
+                let received = action.received_packet();
+                if received matches Some(packet) && packet.stabilization_reply().is_some() {
+                    edge > 0 && received_from == Some((edge - 1) as nat)
+                        && self.actions[edge - 1].sent_packet() == received
+                        && self.states[edge as int].has_current_stabilization_reply(received)
+                } else {
+                    true
+                }
+            },
+            _ => true,
+        }
+    }
+
+    pub(crate) proof fn serial_stabilization_reply_is_current_at(self, edge: nat)
+        requires self.is_valid(), self.serial_dispatches(0, self.actions.len()), edge < self.actions.len(),
+        ensures self.stabilization_reply_is_current_at(edge),
+    {
+        let label = self.actions[edge as int];
+        if let SystemAction::Host { action, .. } = label {
+            let received = action.received_packet();
+            if received matches Some(packet) && packet.stabilization_reply().is_some() {
+                let packet = received.unwrap();
+                assert(self.valid_edge(edge));
+                assert(label.received_origin().is_some());
+                let origin = label.received_origin().unwrap();
+                assert(origin + 1 == edge);
+                let send = self.actions[origin as int];
+                assert(send.sent_packet() == Some(packet));
+                assert(self.valid_edge(origin));
+                // The send's post-state is the receive's pre-state.
+                self.states[edge as int].sent_stabilization_reply_is_current(
+                    self.states[origin as int], send, packet,
+                );
+            }
+        }
+    }
+
     /// Each send to a recipient live in its post-state has a next-edge dispatch.
     pub(crate) open spec fn serves_live_sends(self, start: nat, end: nat) -> bool {
         forall |edge: int| start <= edge < end

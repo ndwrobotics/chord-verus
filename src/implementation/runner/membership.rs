@@ -50,6 +50,15 @@ impl MembershipRunner {
         self.driver.valid_provenance() && self.driver.model().maintenance_safe() && self.driver.idle()
             && trace.is_valid() && trace.states.last() == self.driver.model()
             && trace.serves_live_sends(0, trace.actions.len())
+            && trace.serial_dispatches(0, trace.actions.len())
+    }
+
+    /// Certifies a reply receipt at any recorded edge, including before membership changes.
+    pub(crate) proof fn stabilization_reply_is_current_at(&self, edge: nat)
+        requires self.ready(), edge < self.execution().actions.len(),
+        ensures self.execution().stabilization_reply_is_current_at(edge),
+    {
+        self.execution().serial_stabilization_reply_is_current_at(edge);
     }
 
     pub(crate) closed spec fn round_capacity(&self) -> bool {
@@ -123,6 +132,14 @@ impl MembershipRunner {
                     self.driver.model().maintenance_preserves_safety(before.model());
                 }
                 self.driver.carry_service(before, self.driver.actions().len());
+                let trace = self.execution();
+                let prior = before.execution();
+                assert(label.received_origin().is_none());
+                assert(trace.serial_dispatches(prior.actions.len(), trace.actions.len())) by {
+                    broadcast use vstd::seq::group_seq_axioms;
+                    assert(trace.actions[prior.actions.len() as int] == label);
+                };
+                trace.extend_serial_dispatches(prior, 0);
             }
             assert(self.ready());
         }
@@ -223,15 +240,8 @@ impl MembershipRunner {
                             trace.states[t].chain_same_membership(before.model(), trace.states[from as int]);
                         }
                     };
-                    assert forall |edge: int| from <= edge < trace.actions.len() implies
-                        match #[trigger] trace.actions[edge].received_origin() {
-                            Some(origin) => from <= origin && origin + 1 == edge,
-                            None => true,
-                        } by {
-                        if edge < mid {
-                            assert(trace.actions[edge] == last.actions[edge]);
-                        }
-                    };
+                    trace.extend_serial_dispatches(last, 0);
+                    trace.extend_serial_dispatches(last, from);
                     assert forall |i: int| 0 <= i <= index
                         && #[trigger] start.model().is_member(HostID { value: keys@[i] }) implies ({
                         let key = keys@[i];
