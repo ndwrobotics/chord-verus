@@ -1,6 +1,15 @@
-use super::{CounterExhausted, HostState, Message, Packet};
+use super::{CounterExhausted, Delivery, DiscardReason, HostState, Message, Packet};
 use crate::ring::HostID;
 use std::collections::HashMap;
+
+impl Delivery {
+    fn expect_handled(self) -> (HostState, Option<Packet>) {
+        match self {
+            Self::Handled(host, sent) => (host, sent),
+            _ => panic!("expected handled packet"),
+        }
+    }
+}
 
 #[test]
 fn successor_reply_requires_the_pending_id() {
@@ -9,7 +18,7 @@ fn successor_reply_requires_the_pending_id() {
     let host = HostState::new(owner, [20, 30, 35].map(HostID::new), HostID::new(5));
     let peer = HostState::new(successor, [30, 40, 10].map(HostID::new), owner);
     let (waiting, request) = host.stabilize_from_successor_req().unwrap().unwrap();
-    let (_, reply) = peer.receive(request.unwrap()).unwrap().unwrap();
+    let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
     let reply = reply.unwrap();
     let Message::StabilizeFromSuccessorReply {
         request_id,
@@ -28,15 +37,21 @@ fn successor_reply_requires_the_pending_id() {
         },
         ..reply
     };
-    assert!(waiting.receive(stale).unwrap().is_none());
+    assert!(matches!(
+        waiting.receive(stale).unwrap(),
+        Delivery::Discarded(DiscardReason::StaleReply)
+    ));
 
-    let (updated, notification) = waiting.receive(reply).unwrap().unwrap();
+    let (updated, notification) = waiting.receive(reply).unwrap().expect_handled();
     assert_eq!(updated.successors.map(|id| id.value), [20, 30, 40]);
     assert!(updated.pending_request.is_none());
-    assert_eq!(updated.next_request_id, 1);
+    assert_eq!(updated.next_request_id, 2);
     let notification = notification.unwrap();
     assert_eq!(notification.dst.value, successor.value);
-    assert!(matches!(notification.msg, Message::RectifyTrigger));
+    assert!(matches!(
+        notification.msg,
+        Message::RectifyTrigger { trigger_id: 1 }
+    ));
 }
 
 #[test]
@@ -72,16 +87,10 @@ fn successor_timeout_requires_the_current_request_and_a_dead_peer() {
     let host = HostState::new(owner, [20, 30, tail].map(HostID::new), HostID::new(5));
     let (waiting, _) = host.stabilize_from_successor_req().unwrap().unwrap();
     let peer = HostState::new(HostID::new(20), [30, tail, 10].map(HostID::new), owner);
-    let hosts = HashMap::from([(20, peer)]);
+    let mut hosts = HashMap::from([(20, peer)]);
     assert!(waiting.handle_timeout(&hosts, 0).unwrap().is_none());
 
-    let hosts = HashMap::from([(
-        20,
-        HostState {
-            is_live: false,
-            ..peer
-        },
-    )]);
+    hosts.get_mut(&20).unwrap().is_live = false;
     assert!(waiting.handle_timeout(&hosts, 1).unwrap().is_none());
     let (next, request) = waiting.handle_timeout(&hosts, 0).unwrap().unwrap();
     assert_eq!(next.successors.map(|id| id.value), [30, tail, 0]);
@@ -104,12 +113,12 @@ fn rectify_response_can_update_without_sending_a_packet() {
         .receive(Packet {
             src: candidate,
             dst: owner,
-            msg: Message::RectifyTrigger,
+            msg: Message::RectifyTrigger { trigger_id: 0 },
         })
         .unwrap()
-        .unwrap();
-    let (_, reply) = peer.receive(request.unwrap()).unwrap().unwrap();
-    let (next, sent) = waiting.receive(reply.unwrap()).unwrap().unwrap();
+        .expect_handled();
+    let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
+    let (next, sent) = waiting.receive(reply.unwrap()).unwrap().expect_handled();
 
     assert_eq!(next.predecessor.value, candidate.value);
     assert!(next.pending_request.is_none());
@@ -124,8 +133,8 @@ fn closer_stabilization_reply_and_timeout_choose_different_successors() {
     let peer = HostState::new(successor, [40, 50, 60].map(HostID::new), candidate);
     let closer = HostState::new(candidate, [30, 40, 50].map(HostID::new), owner);
     let (waiting, request) = host.stabilize_from_successor_req().unwrap().unwrap();
-    let (_, reply) = peer.receive(request.unwrap()).unwrap().unwrap();
-    let (waiting_for_closer, query) = waiting.receive(reply.unwrap()).unwrap().unwrap();
+    let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
+    let (waiting_for_closer, query) = waiting.receive(reply.unwrap()).unwrap().expect_handled();
     let query = query.unwrap();
     assert_eq!(query.dst.value, candidate.value);
     assert!(matches!(
@@ -133,8 +142,11 @@ fn closer_stabilization_reply_and_timeout_choose_different_successors() {
         Message::StabilizeFromPredecessorReq { request_id: 1 }
     ));
 
-    let (_, reply) = closer.receive(query).unwrap().unwrap();
-    let (updated, notification) = waiting_for_closer.receive(reply.unwrap()).unwrap().unwrap();
+    let (_, reply) = closer.receive(query).unwrap().expect_handled();
+    let (updated, notification) = waiting_for_closer
+        .receive(reply.unwrap())
+        .unwrap()
+        .expect_handled();
     assert_eq!(updated.successors.map(|id| id.value), [0, 30, 40]);
     assert_eq!(notification.unwrap().dst.value, candidate.value);
 
@@ -159,11 +171,11 @@ fn rectify_requires_the_pending_candidate_and_excludes_arc_endpoints() {
             .receive(Packet {
                 src: HostID::new(candidate),
                 dst: owner,
-                msg: Message::RectifyTrigger,
+                msg: Message::RectifyTrigger { trigger_id: 0 },
             })
             .unwrap()
-            .unwrap();
-        let (_, reply) = peer.receive(request.unwrap()).unwrap().unwrap();
+            .expect_handled();
+        let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
         let reply = reply.unwrap();
         let wrong_candidate = Packet {
             msg: Message::RectifyResponse {
@@ -172,9 +184,12 @@ fn rectify_requires_the_pending_candidate_and_excludes_arc_endpoints() {
             },
             ..reply
         };
-        assert!(waiting.receive(wrong_candidate).unwrap().is_none());
+        assert!(matches!(
+            waiting.receive(wrong_candidate).unwrap(),
+            Delivery::Discarded(DiscardReason::StaleReply)
+        ));
 
-        let (updated, sent) = waiting.receive(reply).unwrap().unwrap();
+        let (updated, sent) = waiting.receive(reply).unwrap().expect_handled();
         assert_eq!(
             updated.predecessor.value, expected_predecessor,
             "candidate {candidate}"
@@ -191,16 +206,21 @@ fn rejoin_keeps_request_ids_and_rejects_a_reply_from_before_failure() {
     let host = HostState::new(owner, [10, 20, 25].map(HostID::new), HostID::new(30));
     let contact = HostState::new(contact_id, [10, 20, 30].map(HostID::new), HostID::new(30));
     let peer = HostState::new(successor, [20, 30, last].map(HostID::new), owner);
+    let contact_only = HashMap::from([(last, contact.copy_state())]);
     let hosts = HashMap::from([(last, contact), (10, peer)]);
+    let peer = &hosts[&10];
     let (waiting, request) = host.stabilize_from_successor_req().unwrap().unwrap();
-    let (_, old_reply) = peer.receive(request.unwrap()).unwrap().unwrap();
+    let (_, old_reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
     let old_reply = old_reply.unwrap();
 
-    assert!(waiting.fail(&HashMap::from([(last, contact)])).is_none());
+    assert!(waiting.fail(&contact_only).is_none());
     let failed = waiting.fail(&hosts).unwrap();
     assert!(!failed.is_live);
     assert!(failed.pending_request.is_none());
-    assert!(failed.receive(old_reply).unwrap().is_none());
+    assert!(matches!(
+        failed.receive(old_reply).unwrap(),
+        Delivery::Ignored
+    ));
     assert!(failed.join(&hosts, successor).is_none());
 
     let rejoined = failed.join(&hosts, contact_id).unwrap();
@@ -213,9 +233,15 @@ fn rejoin_keeps_request_ids_and_rejects_a_reply_from_before_failure() {
         request.msg,
         Message::StabilizeFromSuccessorReq { request_id: 1 }
     ));
-    assert!(waiting.receive(old_reply).unwrap().is_none());
-    let (_, fresh_reply) = peer.receive(request).unwrap().unwrap();
-    let (updated, _) = waiting.receive(fresh_reply.unwrap()).unwrap().unwrap();
+    assert!(matches!(
+        waiting.receive(old_reply).unwrap(),
+        Delivery::Discarded(DiscardReason::StaleReply)
+    ));
+    let (_, fresh_reply) = peer.receive(request).unwrap().expect_handled();
+    let (updated, _) = waiting
+        .receive(fresh_reply.unwrap())
+        .unwrap()
+        .expect_handled();
     assert!(updated.pending_request.is_none());
 }
 
@@ -227,13 +253,53 @@ fn rectify_timeout_can_replace_a_dead_predecessor_outside_the_arc() {
         .receive(Packet {
             src: candidate,
             dst: owner,
-            msg: Message::RectifyTrigger,
+            msg: Message::RectifyTrigger { trigger_id: 0 },
         })
         .unwrap()
-        .unwrap();
+        .expect_handled();
 
     let (next, sent) = waiting.handle_timeout(&HashMap::new(), 0).unwrap().unwrap();
     assert_eq!(next.predecessor.value, candidate.value);
     assert!(next.pending_request.is_none());
     assert!(sent.is_none());
+}
+
+#[test]
+fn rectify_triggers_survive_rejoin_and_allow_out_of_order_delivery() {
+    let [sender, owner, successor] = [5, 10, 20].map(HostID::new);
+    let host = HostState::new(owner, [20, 30, 40].map(HostID::new), sender);
+    let contact = HostState::new(sender, [20, 30, 40].map(HostID::new), successor);
+    let peer = HostState::new(successor, [30, 40, 5].map(HostID::new), owner);
+    let hosts = HashMap::from([(5, contact), (20, peer)]);
+    let trigger = |trigger_id| Packet {
+        src: sender,
+        dst: owner,
+        msg: Message::RectifyTrigger { trigger_id },
+    };
+
+    let (busy, _) = host.receive(trigger(9)).unwrap().expect_handled();
+    assert!(matches!(
+        busy.receive(trigger(9)).unwrap(),
+        Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
+    ));
+    assert!(matches!(
+        busy.receive(trigger(7)).unwrap(),
+        Delivery::Ignored
+    ));
+
+    let failed = busy.fail(&hosts).unwrap();
+    let rejoined = failed.join(&hosts, sender).unwrap();
+    assert!(matches!(
+        rejoined.receive(trigger(9)).unwrap(),
+        Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
+    ));
+    let (waiting, query) = rejoined.receive(trigger(7)).unwrap().expect_handled();
+    assert!(matches!(
+        query.unwrap().msg,
+        Message::RectifyRequest { request_id: 1, .. }
+    ));
+    assert!(matches!(
+        waiting.receive(trigger(7)).unwrap(),
+        Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
+    ));
 }

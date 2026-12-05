@@ -1,6 +1,6 @@
 //! Abstraction from executable host state and packets to the protocol model.
 
-use super::{EventResult, HostState, Message, Packet};
+use super::{CounterExhausted, Delivery, DiscardReason, EventResult, HostState, Message, Packet, TRIGGER_ID_SPACE};
 use crate::{hosts, ring::HostID};
 use vstd::prelude::*;
 
@@ -22,7 +22,8 @@ impl Message {
                 hosts::Message::StabilizeFromPredecessorReply {
                     request_id: request_id as nat, succ_list: succ_list@,
                 },
-            Self::RectifyTrigger => hosts::Message::RectifyTrigger,
+            Self::RectifyTrigger { trigger_id } =>
+                hosts::Message::RectifyTrigger { trigger_id: trigger_id as nat },
             Self::RectifyRequest { request_id, candidate } =>
                 hosts::Message::RectifyRequest { request_id: request_id as nat, candidate },
             Self::RectifyResponse { request_id, candidate } =>
@@ -49,7 +50,64 @@ impl HostState {
                 None => None,
             },
             next_request_id: self.next_request_id as nat,
+            handled_rectify_triggers: model_triggers(self.handled_rectify_triggers@.dom()),
         }
+    }
+}
+
+pub(crate) open spec fn decode_trigger(key: u128) -> (HostID, nat) {
+    (
+        HostID { value: ((key as int) / (TRIGGER_ID_SPACE as int)) as u64 },
+        ((key as int) % (TRIGGER_ID_SPACE as int)) as nat,
+    )
+}
+
+pub(super) proof fn trigger_key_inverse(key: u128, sender: HostID, trigger_id: u64)
+    requires key as int == sender.value as int * TRIGGER_ID_SPACE as int + trigger_id as int,
+    ensures decode_trigger(key) == (sender, trigger_id as nat),
+{
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+        key as int, TRIGGER_ID_SPACE as int, sender.value as int, trigger_id as int,
+    );
+}
+
+pub(crate) open spec fn model_triggers(keys: Set<u128>) -> Set<(HostID, nat)> {
+    keys.map(|key: u128| decode_trigger(key))
+}
+
+pub(super) proof fn trigger_membership(keys: Set<u128>, key: u128, sender: HostID, trigger_id: u64)
+    requires key as int == sender.value as int * TRIGGER_ID_SPACE as int + trigger_id as int,
+    ensures keys.contains(key) == model_triggers(keys).contains((sender, trigger_id as nat)),
+{
+    broadcast use Set::lemma_map_contains;
+    trigger_key_inverse(key, sender, trigger_id);
+    if model_triggers(keys).contains((sender, trigger_id as nat)) {
+        let other = choose |other: u128| keys.contains(other)
+            && #[trigger] decode_trigger(other) == (sender, trigger_id as nat);
+        let base = TRIGGER_ID_SPACE as int;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(other as int, base);
+        assert(other as int / base <= u64::MAX);
+        assert(other == key);
+    }
+}
+
+impl HostState {
+    pub(super) proof fn prove_recorded_trigger(
+        &self, before: hosts::HostState, sender: HostID, trigger_id: u64, keys: Set<u128>, key: u128,
+    )
+        requires
+            before == (hosts::HostState {
+                handled_rectify_triggers: model_triggers(keys), ..self.model()
+            }),
+            self.handled_rectify_triggers@.dom() == keys.insert(key),
+            key as int == sender.value as int * TRIGGER_ID_SPACE as int + trigger_id as int,
+        ensures self.model() == (hosts::HostState {
+            handled_rectify_triggers: before.handled_rectify_triggers.insert((sender, trigger_id as nat)),
+            ..before
+        }),
+    {
+        trigger_key_inverse(key, sender, trigger_id);
+        keys.lemma_set_map_insert_commute(key, |key: u128| decode_trigger(key));
     }
 }
 
@@ -63,14 +121,39 @@ pub(crate) open spec fn refines_step(
     result: EventResult,
     previous: HostState,
     states: Map<HostID, hosts::HostState>,
-    received: Option<hosts::Packet>,
+    action: hosts::HostAction,
 ) -> bool {
     match result {
         Ok(Some((next, sent))) => {
             &&& next.model().id() == previous.model().id()
             &&& next.model().is_live() == previous.model().is_live()
-            &&& next.model().step(&previous.model(), states, received, model_packet(sent))
+            &&& next.model().step_with_action(&previous.model(), states, action, model_packet(sent))
         },
+        _ => true,
+    }
+}
+
+impl DiscardReason {
+    pub(crate) open spec fn model(self, packet: hosts::Packet) -> hosts::HostAction {
+        match self {
+            Self::StaleReply => hosts::HostAction::DiscardStaleReply { packet },
+            Self::DuplicateRectifyTrigger => hosts::HostAction::DiscardDuplicateRectifyTrigger { packet },
+        }
+    }
+}
+
+pub(crate) open spec fn refines_delivery(
+    result: Result<Delivery, CounterExhausted>,
+    previous: HostState,
+    states: Map<HostID, hosts::HostState>,
+    packet: hosts::Packet,
+) -> bool {
+    match result {
+        Ok(Delivery::Handled(next, sent)) => refines_step(
+            Ok(Some((next, sent))), previous, states, hosts::HostAction::HandlePacket { packet },
+        ),
+        Ok(Delivery::Discarded(reason)) =>
+            previous.model().step_with_action(&previous.model(), states, reason.model(packet), None),
         _ => true,
     }
 }

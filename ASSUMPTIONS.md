@@ -4,9 +4,11 @@ This file records conditions that the Chord model and its proofs rely on, includ
 
 ## Request and rectify trigger IDs survive failure and rejoin
 
-Each `RingPosition` keeps its `next_request_id` across failures and rejoins. `SpecState::init` and `HostState::init` require an empty `pending_request`, a zero `next_request_id`, and an empty set of handled rectify triggers for bootstrap and first registration. Bootstrap has an empty network, so a host with a pending request could wait for a reply to a request it never sent. A host uses the current ID when sending a request or a `RectifyTrigger` and advances the shared counter. Failure and rejoin clear `pending_request` and preserve the counter. An implementation must make the advanced counter durable before sending and preserve it when the same position becomes active again.
+Each `RingPosition` keeps its `next_request_id` across failures and rejoins. `SpecState::init` and `HostState::init` require an empty `pending_request`, a zero `next_request_id`, and an empty set of handled rectify triggers for bootstrap and first registration. Bootstrap has an empty network, so a host with a pending request could wait for a reply to a request it never sent. A host uses the current ID when sending a request or a `RectifyTrigger` and advances the shared counter. Failure and rejoin clear `pending_request` and preserve the counter and the handled-trigger set. An implementation must make the advanced counter durable before sending and preserve it when the same position becomes active again.
 
 Reply handlers match the sender and request ID against the pending request. Reusing an ID could let a delayed reply from before a failure match a new request to the same peer. The host model represents persistence through its state transitions, and `host_step_preserves_request_sequence` proves the counter never decreases across those transitions. `SpecState::next` applies each existing host's transition to its stored pre-state. [Host model](src/hosts.rs) · [Host proofs](src/hosts/proofs.rs) · [System transition](src/system.rs)
+
+The in-memory implementation records a `(sender, trigger_id)` pair when the host starts rectification. It retains the full set so a delayed first delivery remains eligible even after a higher ID has been handled. The executable counter is a checked `u64`. If advancing it fails, the driver reports exhaustion and commits neither a host update nor a packet send. This gives executable refinement for finite traces. The abstract fairness condition requires a continuously live host to start stabilization infinitely often, so a checked finite counter cannot meet it on an infinite run. [Executable host](src/implementation/mod.rs) · [Driver](src/implementation/driver.rs)
 
 ## Timeouts detect dead peers
 
@@ -16,7 +18,7 @@ The caller supplies the host and request ID captured when scheduling a timer, an
 
 ## Packet delivery in the executable driver
 
-The driver exposes delivery by index into its append-only history of packets emitted by host steps. Indices stay valid after delivery, so a caller can model packet delay, reordering, duplication, and loss by choosing which entries to deliver and when. The model view maps this history to a set of sent packets, and the driver proof uses index membership to satisfy `SpecState::next`'s delivery guard. [Driver](src/implementation/driver.rs) · [Driver refinement proofs](src/implementation/proofs.rs) · [System transition](src/system.rs)
+The driver exposes delivery by index into its append-only history of packets emitted by host steps. Indices stay valid after delivery, so a caller can model packet delay, reordering, duplication, and loss by choosing which entries to deliver and when. The model view maps this history to a set of sent packets. The driver also records a ghost action for each step and maps each history index to its original send edge. Its proof checks `SpecState::next_with_action` and verifies that each handled or discarded delivery cites an earlier edge that sent that packet. An ignored event projects to `SystemAction::Stutter`. [Driver](src/implementation/driver.rs) · [Driver refinement proofs](src/implementation/proofs.rs) · [System transition](src/system.rs)
 
 ## Failures covered by the host model
 

@@ -1,7 +1,7 @@
 //! In-memory dispatcher for maintenance events.
 
-use super::{CounterExhausted, HostState, Packet};
-use crate::ring::HostID;
+use super::{CounterExhausted, Delivery, DiscardReason, HostState, Packet};
+use crate::{ring::HostID, system::SystemAction};
 use std::collections::HashMap;
 use vstd::prelude::*;
 
@@ -11,10 +11,10 @@ mod tests;
 #[cfg(verus_keep_ghost)]
 use super::{
     proofs::{history_can_deliver, model_history, model_history_push, model_hosts_insert},
-    refinement::{model_hosts, model_packet, refines_step},
+    refinement::{model_hosts, model_packet, refines_delivery, refines_step},
 };
 #[cfg(verus_keep_ghost)]
-use crate::system::SpecState;
+use crate::{hosts::HostAction, system::SpecState};
 
 verus! {
 
@@ -27,13 +27,46 @@ pub(crate) enum Event {
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Ignored,
+    Discarded(DiscardReason),
     Applied { sent_index: Option<usize> },
+}
+
+impl Event {
+    pub(crate) open spec fn labels(
+        self, outcome: Result<Outcome, CounterExhausted>, id: HostID, label: SystemAction,
+        send_origins: Seq<nat>,
+    ) -> bool {
+        match outcome {
+            Ok(Outcome::Ignored) | Err(_) => label == SystemAction::Stutter,
+            Ok(Outcome::Discarded(reason)) => match (self, label) {
+                (Self::Deliver { sent_index }, SystemAction::Host {
+                    id: actor, action, sent: None, received_from: Some(origin),
+                }) => actor == id && (sent_index as nat) < send_origins.len()
+                    && origin == send_origins[sent_index as int]
+                    && (action.received_packet() matches Some(packet) && action == reason.model(packet)),
+                _ => false,
+            },
+            Ok(Outcome::Applied { .. }) => match label {
+                SystemAction::Host { id: actor, action, received_from, .. } =>
+                    actor == id && match self {
+                        Self::Stabilize => action is StartStabilize && received_from.is_none(),
+                        Self::Timeout { .. } => action is Timeout && received_from.is_none(),
+                        Self::Deliver { sent_index } =>
+                            action is HandlePacket && (sent_index as nat) < send_origins.len()
+                                && received_from == Some(send_origins[sent_index as int]),
+                    },
+                _ => false,
+            },
+        }
+    }
 }
 
 /// Keeps a sent-packet history. Delivery by index permits delay, duplication, and reordering.
 pub(crate) struct Driver {
     hosts: HashMap<u64, HostState>,
     history: Vec<Packet>,
+    actions: Ghost<Seq<SystemAction>>,
+    send_edges: Ghost<Seq<nat>>,
 }
 
 impl Driver {
@@ -41,56 +74,192 @@ impl Driver {
         SpecState::from_parts(model_hosts(self.hosts@), model_history(self.history@))
     }
 
-    pub(crate) fn new(hosts: HashMap<u64, HostState>) -> Self {
-        Self { hosts, history: Vec::new() }
+    pub(crate) closed spec fn actions(&self) -> Seq<SystemAction> {
+        self.actions@
+    }
+
+    pub(crate) closed spec fn send_origins(&self) -> Seq<nat> {
+        self.send_edges@
+    }
+
+    pub(crate) closed spec fn valid_provenance(&self) -> bool {
+        self.send_edges@.len() == self.history@.len()
+            && forall |index: int| 0 <= index < self.history@.len() ==> {
+                let edge = #[trigger] self.send_edges@[index];
+                edge < self.actions@.len()
+                    && self.actions@[edge as int].sent_packet() == Some(self.history@[index].model())
+            }
+            && forall |earlier: int, later: int|
+                #![trigger self.send_edges@[earlier], self.send_edges@[later]]
+                0 <= earlier < later < self.send_edges@.len()
+                    ==> self.send_edges@[earlier] < self.send_edges@[later]
+    }
+
+    pub(crate) fn new(hosts: HashMap<u64, HostState>) -> (driver: Self)
+        ensures driver.actions().len() == 0, driver.valid_provenance(),
+    {
+        Self {
+            hosts,
+            history: Vec::new(),
+            actions: Ghost(Seq::empty()),
+            send_edges: Ghost(Seq::empty()),
+        }
     }
 
     pub(crate) fn step(&mut self, id: HostID, event: Event) -> (result: Result<Outcome, CounterExhausted>)
+        requires old(self).valid_provenance(),
         ensures
+            final(self).valid_provenance(),
             final(self).model().next(old(self).model()),
             !matches!(result, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
+            ({
+                let edge = old(self).actions().len();
+                let action = final(self).actions()[edge as int];
+                final(self).actions() == old(self).actions().push(action)
+                    && final(self).model().next_with_action(old(self).model(), action)
+                    && action.has_valid_origin(edge, |t: nat| old(self).actions()[t as int])
+                    && event.labels(result, id, action, old(self).send_origins())
+                    && action.sent_packet().is_some()
+                        == matches!(result, Ok(Outcome::Applied { sent_index: Some(_) }))
+            }),
+            match result {
+                Ok(Outcome::Applied { sent_index: Some(index) }) =>
+                    index == old(self).send_origins().len()
+                        && final(self).send_origins() == old(self).send_origins().push(old(self).actions().len()),
+                _ => final(self).send_origins() == old(self).send_origins(),
+            },
     {
+        let ghost history = self.history@;
+        let ghost actions = self.actions@;
+        let ghost send_edges = self.send_edges@;
+        let (result, Ghost(action)) = self.dispatch(id, event);
+        let ghost edge = actions.len();
+        self.actions = Ghost(actions.push(action));
+        if let Ok(Outcome::Applied { sent_index: Some(_) }) = result {
+            self.send_edges = Ghost(send_edges.push(edge));
+        }
+        proof {
+            assert forall |index: int| 0 <= index < self.history@.len() implies ({
+                let origin = #[trigger] self.send_edges@[index];
+                origin < self.actions@.len()
+                    && self.actions@[origin as int].sent_packet() == Some(self.history@[index].model())
+            }) by {
+                if index < history.len() {
+                    assert(send_edges[index] < actions.len());
+                }
+            }
+            assert forall |earlier: int, later: int|
+                #![trigger self.send_edges@[earlier], self.send_edges@[later]]
+                0 <= earlier < later < self.send_edges@.len()
+                implies self.send_edges@[earlier] < self.send_edges@[later] by {
+                if later < send_edges.len() {
+                    assert(send_edges[earlier] < send_edges[later]);
+                } else {
+                    assert(send_edges[earlier] < actions.len());
+                }
+            }
+        }
+        result
+    }
+
+    fn dispatch(&mut self, id: HostID, event: Event)
+        -> (dispatch: (Result<Outcome, CounterExhausted>, Ghost<SystemAction>))
+        requires old(self).valid_provenance(),
+        ensures
+            final(self).actions@ == old(self).actions@,
+            final(self).send_edges@ == old(self).send_edges@,
+            final(self).model().next(old(self).model()),
+            final(self).model().next_with_action(old(self).model(), dispatch.1@),
+            dispatch.1@.has_valid_origin(old(self).actions@.len(), |t: nat| old(self).actions@[t as int]),
+            event.labels(dispatch.0, id, dispatch.1@, old(self).send_origins()),
+            !matches!(dispatch.0, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
+            match dispatch.0 {
+                Ok(Outcome::Applied { sent_index: Some(index) }) =>
+                    index == old(self).history@.len()
+                        && final(self).history@.len() == index + 1
+                        && final(self).history@.take(index as int) == old(self).history@
+                        && dispatch.1@.sent_packet() == Some(final(self).history@[index as int].model()),
+                _ => final(self).history@ == old(self).history@ && dispatch.1@.sent_packet().is_none(),
+            },
+    {
+        let ghost before = self.model();
         let ghost states = model_hosts(self.hosts@);
         let ghost history = self.history@;
         proof {
-            self.model().stutter();
+            before.label_stutter();
         }
         let host = match self.hosts.get(&id.value) {
-            Some(host) if host.id.value == id.value => *host,
-            _ => return Ok(Outcome::Ignored),
+            Some(host) if host.id.value == id.value => host,
+            _ => return (Ok(Outcome::Ignored), Ghost(SystemAction::Stutter)),
         };
 
-        let ghost mut received = None::<Packet>;
+        proof {
+            broadcast use Set::lemma_map_by_contains;
+            assert(states.contains_key(id));
+            assert(states.index(id) == host.model());
+        }
+        let ghost mut received_from = None::<nat>;
+        let ghost action;
         let result = match event {
-            Event::Stabilize => host.stabilize_from_successor_req(),
-            Event::Timeout { request_id } => host.handle_timeout(&self.hosts, request_id),
+            Event::Stabilize => {
+                proof { action = HostAction::StartStabilize; }
+                let result = host.stabilize_from_successor_req();
+                assert(refines_step(result, *host, states, action));
+                result
+            },
+            Event::Timeout { request_id } => {
+                proof { action = HostAction::Timeout; }
+                let result = host.handle_timeout(&self.hosts, request_id);
+                assert(refines_step(result, *host, states, action));
+                result
+            },
             Event::Deliver { sent_index } => {
                 if sent_index >= self.history.len() {
-                    return Ok(Outcome::Ignored);
-                }
-                proof {
-                    history_can_deliver(history, sent_index as int);
+                    return (Ok(Outcome::Ignored), Ghost(SystemAction::Stutter));
                 }
                 let packet = self.history[sent_index];
                 proof {
-                    received = Some(packet);
+                    history_can_deliver(history, sent_index as int);
+                    let edge = self.send_edges@[sent_index as int];
+                    assert(self.actions@[edge as int].sent_packet() == Some(packet.model()));
+                    received_from = Some(edge);
+                    action = HostAction::HandlePacket { packet: packet.model() };
                 }
-                host.receive(packet)
+                let delivery = host.receive(packet);
+                assert(refines_delivery(delivery, *host, states, packet.model()));
+                match delivery {
+                    Ok(Delivery::Handled(next, sent)) => {
+                        assert(refines_step(Ok(Some((next, sent))), *host, states, action));
+                        Ok(Some((next, sent)))
+                    },
+                    Ok(Delivery::Ignored) => Ok(None),
+                    Ok(Delivery::Discarded(reason)) => {
+                        let ghost discard = reason.model(packet.model());
+                        proof {
+                            before.label_maintenance_step(id, host.model(), discard, None, received_from);
+                            assert(states.insert(id, host.model()) =~= states);
+                        }
+                        return (
+                            Ok(Outcome::Discarded(reason)),
+                            Ghost(SystemAction::Host { id, action: discard, sent: None, received_from }),
+                        );
+                    },
+                    Err(error) => Err(error),
+                }
             },
         };
         proof {
-            assert(refines_step(result, host, states, model_packet(received)));
+            assert(refines_step(result, *host, states, action));
         }
         let (next, sent) = match result {
             Ok(Some(transition)) => transition,
-            Ok(None) => return Ok(Outcome::Ignored),
-            Err(error) => return Err(error),
+            Ok(None) => return (Ok(Outcome::Ignored), Ghost(SystemAction::Stutter)),
+            Err(error) => return (Err(error), Ghost(SystemAction::Stutter)),
         };
 
+        let ghost label = SystemAction::Host { id, action, sent: model_packet(sent), received_from };
         proof {
-            SpecState::maintenance_step(
-                states, model_history(history), id, next.model(), model_packet(received), model_packet(sent),
-            );
+            before.label_maintenance_step(id, next.model(), action, model_packet(sent), received_from);
             model_hosts_insert(self.hosts@, id, next);
         }
         self.hosts.insert(id.value, next);
@@ -99,13 +268,14 @@ impl Driver {
                 let index = self.history.len();
                 proof {
                     model_history_push(history, packet);
+                    assert(history.push(packet).take(index as int) =~= history);
                 }
                 self.history.push(packet);
                 Some(index)
             },
             None => None,
         };
-        Ok(Outcome::Applied { sent_index })
+        (Ok(Outcome::Applied { sent_index }), Ghost(label))
     }
 }
 

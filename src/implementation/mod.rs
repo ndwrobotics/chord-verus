@@ -20,7 +20,7 @@ use crate::hosts;
 #[cfg(verus_keep_ghost)]
 use proofs::failure_refines_step;
 #[cfg(verus_keep_ghost)]
-use refinement::{model_hosts, model_result, refines_step};
+use refinement::{model_hosts, model_result, model_triggers, refines_delivery, refines_step, trigger_membership};
 
 verus! {
 
@@ -31,7 +31,7 @@ pub enum Message {
     StabilizeFromSuccessorReply { request_id: u64, succ_list: [HostID; R], prdc: HostID },
     StabilizeFromPredecessorReq { request_id: u64 },
     StabilizeFromPredecessorReply { request_id: u64, succ_list: [HostID; R] },
-    RectifyTrigger,
+    RectifyTrigger { trigger_id: u64 },
     RectifyRequest { request_id: u64, candidate: HostID },
     RectifyResponse { request_id: u64, candidate: HostID },
 }
@@ -55,7 +55,18 @@ pub struct CounterExhausted;
 // None ignores the event. A transition can update the host without sending a packet.
 type EventResult = Result<Option<(HostState, Option<Packet>)>, CounterExhausted>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DiscardReason {
+    StaleReply,
+    DuplicateRectifyTrigger,
+}
+
+pub(crate) enum Delivery {
+    Ignored,
+    Discarded(DiscardReason),
+    Handled(HostState, Option<Packet>),
+}
+
 pub struct HostState {
     pub(crate) id: HostID,
     pub(crate) is_live: bool,
@@ -63,8 +74,18 @@ pub struct HostState {
     pub(crate) predecessor: HostID,
     /// The destination and message of an outstanding query.
     pub(crate) pending_request: Option<(HostID, Message)>,
-    /// The next request ID for this host, including across failure and rejoin.
+    /// The next ID for a request or notification, including across failure and rejoin.
     pub(crate) next_request_id: u64,
+    /// The high and low halves of each key hold the sender and notification ID.
+    pub(crate) handled_rectify_triggers: HashMap<u128, ()>,
+}
+
+pub(crate) const TRIGGER_ID_SPACE: u128 = 0x1_0000_0000_0000_0000;
+
+fn trigger_key(sender: HostID, trigger_id: u64) -> (key: u128)
+    ensures key as int == sender.value as int * TRIGGER_ID_SPACE as int + trigger_id as int,
+{
+    sender.value as u128 * TRIGGER_ID_SPACE + trigger_id as u128
 }
 
 impl HostState {
@@ -77,13 +98,23 @@ impl HostState {
             predecessor,
             pending_request: None,
             next_request_id: 0,
+            handled_rectify_triggers: HashMap::new(),
+        }
+    }
+
+    fn copy_state(&self) -> (copy: Self)
+        ensures copy.model() == self.model(),
+    {
+        Self {
+            handled_rectify_triggers: self.handled_rectify_triggers.clone(),
+            ..*self
         }
     }
 
     /// Joins using the contact's state before this transition.
     pub(crate) fn join(&self, hosts_before: &HashMap<u64, Self>, contact: HostID) -> (result: Option<Self>)
         ensures match result {
-            Some(next) => next.model().step(&self.model(), model_hosts(hosts_before@), None, None),
+            Some(next) => next.model().step_with_action(&self.model(), model_hosts(hosts_before@), hosts::HostAction::Join { contact }, None),
             None => true,
         },
     {
@@ -102,7 +133,7 @@ impl HostState {
                     successors: host.successors,
                     predecessor: contact,
                     pending_request: None,
-                    ..*self
+                    ..self.copy_state()
                 };
                 assert(self.model().join(model_hosts(hosts_before@), contact) == Some(next.model()));
                 Some(next)
@@ -114,7 +145,7 @@ impl HostState {
     /// Computes the host-local failure transition. The driver must also check the system invariant.
     fn fail(&self, hosts_before: &HashMap<u64, Self>) -> (result: Option<Self>)
         ensures match result {
-            Some(next) => next.model().step(&self.model(), model_hosts(hosts_before@), None, None),
+            Some(next) => next.model().step_with_action(&self.model(), model_hosts(hosts_before@), hosts::HostAction::Fail, None),
             None => true,
         },
     {
@@ -136,7 +167,7 @@ impl HostState {
             || is_live_host(hosts_before, second)
             || is_live_host(hosts_before, third)
         {
-            let next = Self { is_live: false, pending_request: None, ..*self };
+            let next = Self { is_live: false, pending_request: None, ..self.copy_state() };
             proof {
                 assert(self.successors@ =~= seq![first, second, third]);
                 failure_refines_step(self.model(), next.model(), model_hosts(hosts_before@), first, second, third);
@@ -147,7 +178,7 @@ impl HostState {
         }
     }
 
-    fn send_request(&self, dst: HostID, msg: Message) -> (result: EventResult)
+    fn send_request(self, dst: HostID, msg: Message) -> (result: EventResult)
         ensures result is Ok ==> model_result(result) == Some(self.model().send_request(dst, msg.model())),
     {
         match self.next_request_id.checked_add(1) {
@@ -155,9 +186,28 @@ impl HostState {
                 let next = Self {
                     pending_request: Some((dst, msg)),
                     next_request_id,
-                    ..*self
+                    ..self
                 };
-                Ok(Some((next, Some(Packet { src: self.id, dst, msg }))))
+                let src = next.id;
+                Ok(Some((next, Some(Packet { src, dst, msg }))))
+            },
+            None => Err(CounterExhausted),
+        }
+    }
+
+    fn send_rectify_trigger(mut self, dst: HostID) -> (result: EventResult)
+        ensures result is Ok ==> model_result(result) == Some(self.model().send_rectify_trigger(dst)),
+    {
+        let trigger_id = self.next_request_id;
+        match trigger_id.checked_add(1) {
+            Some(next_request_id) => {
+                let src = self.id;
+                self.next_request_id = next_request_id;
+                Ok(Some((self, Some(Packet {
+                    src,
+                    dst,
+                    msg: Message::RectifyTrigger { trigger_id },
+                }))))
             },
             None => Err(CounterExhausted),
         }
@@ -166,14 +216,14 @@ impl HostState {
     pub(crate) fn stabilize_from_successor_req(&self) -> (result: EventResult)
         ensures
             result is Ok ==> model_result(result) == self.model().stabilize_from_successor_req(),
-            forall |states: Map<HostID, hosts::HostState>| refines_step(result, *self, states, None),
+            forall |states: Map<HostID, hosts::HostState>| refines_step(result, *self, states, hosts::HostAction::StartStabilize),
     {
         if !self.is_live || self.pending_request.is_some() {
             return Ok(None);
         }
 
         let msg = Message::StabilizeFromSuccessorReq { request_id: self.next_request_id };
-        self.send_request(self.successors[0], msg)
+        self.copy_state().send_request(self.successors[0], msg)
     }
 
     /// Refreshes the list and either queries a closer candidate or notifies the successor.
@@ -200,24 +250,78 @@ impl HostState {
         let next = Self {
             successors: prepend_successor(src, succ_list),
             pending_request: None,
-            ..*self
+            ..self.copy_state()
         };
         if between_exec(self.id, prdc, src) {
             let msg = Message::StabilizeFromPredecessorReq { request_id: next.next_request_id };
             next.send_request(prdc, msg)
         } else {
-            Ok(Some((next, Some(Packet { src: self.id, dst: src, msg: Message::RectifyTrigger }))))
+            next.send_rectify_trigger(src)
         }
     }
 
-    pub(crate) fn receive(&self, packet: Packet) -> (result: EventResult)
+    fn is_stale_reply(&self, packet: Packet) -> (stale: bool)
+        requires self.is_live, packet.dst == self.id,
+        ensures stale == self.model().is_stale_reply(packet.model()),
+    {
+        let src = packet.src.value;
+        match packet.msg {
+            Message::StabilizeFromSuccessorReply { request_id, .. } => !matches!(
+                self.pending_request,
+                Some((peer, Message::StabilizeFromSuccessorReq { request_id: pending_id }))
+                    if peer.value == src && pending_id == request_id
+            ),
+            Message::StabilizeFromPredecessorReply { request_id, .. } => !matches!(
+                self.pending_request,
+                Some((peer, Message::StabilizeFromPredecessorReq { request_id: pending_id }))
+                    if peer.value == src && pending_id == request_id
+            ),
+            Message::RectifyResponse { request_id, candidate } => !matches!(
+                self.pending_request,
+                Some((peer, Message::RectifyRequest { request_id: pending_id, candidate: pending_candidate }))
+                    if peer.value == src && pending_id == request_id && pending_candidate.value == candidate.value
+            ),
+            _ => false,
+        }
+    }
+
+    fn has_handled_trigger(&self, sender: HostID, trigger_id: u64) -> (handled: bool)
+        ensures handled == self.model().handled_rectify_trigger((sender, trigger_id as nat)),
+    {
+        let key = trigger_key(sender, trigger_id);
+        proof {
+            trigger_membership(self.handled_rectify_triggers@.dom(), key, sender, trigger_id);
+        }
+        self.handled_rectify_triggers.contains_key(&key)
+    }
+
+    pub(crate) fn receive(&self, packet: Packet) -> (result: Result<Delivery, CounterExhausted>)
         ensures forall |states: Map<HostID, hosts::HostState>|
-            refines_step(result, *self, states, Some(packet.model())),
+            refines_delivery(result, *self, states, packet.model()),
     {
         if !self.is_live || packet.dst.value != self.id.value {
-            return Ok(None);
+            return Ok(Delivery::Ignored);
         }
+        if self.is_stale_reply(packet) {
+            return Ok(Delivery::Discarded(DiscardReason::StaleReply));
+        }
+        if let Message::RectifyTrigger { trigger_id } = packet.msg {
+            if self.has_handled_trigger(packet.src, trigger_id) {
+                return Ok(Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger));
+            }
+        }
+        match self.handle_packet(packet) {
+            Ok(Some((next, sent))) => Ok(Delivery::Handled(next, sent)),
+            Ok(None) => Ok(Delivery::Ignored),
+            Err(error) => Err(error),
+        }
+    }
 
+    fn handle_packet(&self, packet: Packet) -> (result: EventResult)
+        requires self.is_live, packet.dst == self.id,
+        ensures forall |states: Map<HostID, hosts::HostState>|
+            refines_step(result, *self, states, hosts::HostAction::HandlePacket { packet: packet.model() }),
+    {
         let src = packet.src;
         let reply = match packet.msg {
             Message::StabilizeFromSuccessorReq { request_id } => {
@@ -243,16 +347,26 @@ impl HostState {
                 let next = Self {
                     successors: prepend_successor(src, succ_list),
                     pending_request: None,
-                    ..*self
+                    ..self.copy_state()
                 };
-                return Ok(Some((next, Some(Packet { src: self.id, dst: src, msg: Message::RectifyTrigger }))));
+                return next.send_rectify_trigger(src);
             },
-            Message::RectifyTrigger => {
-                if self.pending_request.is_some() {
+            Message::RectifyTrigger { trigger_id } => {
+                if self.pending_request.is_some() || self.has_handled_trigger(src, trigger_id) {
                     return Ok(None);
                 }
+                let key = trigger_key(src, trigger_id);
                 let query = Message::RectifyRequest { request_id: self.next_request_id, candidate: src };
-                return self.send_request(self.predecessor, query);
+                let dst = self.predecessor;
+                let mut next = self.copy_state();
+                let ghost before = next.model();
+                let ghost keys = next.handled_rectify_triggers@.dom();
+                next.handled_rectify_triggers.insert(key, ());
+                proof {
+                    assert(before.handled_rectify_triggers == model_triggers(keys));
+                    next.prove_recorded_trigger(before, src, trigger_id, keys, key);
+                }
+                return next.send_request(dst, query);
             },
             Message::RectifyRequest { request_id, candidate } => {
                 Message::RectifyResponse { request_id, candidate }
@@ -273,16 +387,16 @@ impl HostState {
                 } else {
                     self.predecessor
                 };
-                return Ok(Some((Self { predecessor, pending_request: None, ..*self }, None)));
+                return Ok(Some((Self { predecessor, pending_request: None, ..self.copy_state() }, None)));
             },
             Message::Empty => return Ok(None),
         };
-        Ok(Some((*self, Some(Packet { src: self.id, dst: src, msg: reply }))))
+        Ok(Some((self.copy_state(), Some(Packet { src: self.id, dst: src, msg: reply }))))
     }
 
     /// Applies a timer for the current request if its peer is absent or inactive.
     pub(crate) fn handle_timeout(&self, hosts_before: &HashMap<u64, Self>, timer_id: u64) -> (result: EventResult)
-        ensures refines_step(result, *self, model_hosts(hosts_before@), None),
+        ensures refines_step(result, *self, model_hosts(hosts_before@), hosts::HostAction::Timeout),
     {
         let (peer, request) = match self.pending_request {
             Some(pending) if self.is_live => pending,
@@ -292,20 +406,26 @@ impl HostState {
             return Ok(None);
         }
 
-        let idle = Self { pending_request: None, ..*self };
         let head = self.successors[0];
         match request {
             Message::StabilizeFromSuccessorReq { request_id }
                 if request_id == timer_id && peer.value == head.value => {
-                let next = Self { successors: rotate_successors(self.successors), ..idle };
-                next.stabilize_from_successor_req()
+                let next = Self {
+                    successors: rotate_successors(self.successors),
+                    pending_request: None,
+                    ..self.copy_state()
+                };
+                let dst = next.successors[0];
+                let msg = Message::StabilizeFromSuccessorReq { request_id: next.next_request_id };
+                next.send_request(dst, msg)
             },
             Message::StabilizeFromPredecessorReq { request_id } if request_id == timer_id => {
-                Ok(Some((idle, Some(Packet { src: self.id, dst: head, msg: Message::RectifyTrigger }))))
+                Self { pending_request: None, ..self.copy_state() }.send_rectify_trigger(head)
             },
             Message::RectifyRequest { request_id, candidate }
                 if request_id == timer_id && peer.value == self.predecessor.value => {
-                Ok(Some((Self { predecessor: candidate, ..idle }, None)))
+                let next = Self { predecessor: candidate, pending_request: None, ..self.copy_state() };
+                Ok(Some((next, None)))
             },
             _ => Ok(None),
         }

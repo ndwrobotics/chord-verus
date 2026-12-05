@@ -17,6 +17,49 @@ proof fn bootstrap_initializes_request_state(state: SpecState, id: HostID)
 }
 
 impl SpecState {
+    pub(crate) proof fn label_stutter(self)
+        ensures self.next_with_action(self, SystemAction::Stutter), self.next(self),
+    {
+        assert(self.next_with_action(self, SystemAction::Stutter));
+    }
+
+    /// Lift a labelled maintenance action, including a discard, into a system step.
+    pub(crate) proof fn label_maintenance_step(
+        self, id: HostID, next: crate::hosts::HostState, action: HostAction,
+        sent: Option<Packet>, received_from: Option<nat>,
+    )
+        requires
+            self.host_states.contains_key(id),
+            next.id() == id,
+            next.is_live() == self.host_states.index(id).is_live(),
+            next.step_with_action(&self.host_states.index(id), self.host_states, action, sent),
+            match action.received_packet() {
+                Some(packet) => self.network.contains(packet),
+                None => true,
+            },
+        ensures ({
+            let after = SpecState::from_parts(
+                self.host_states.insert(id, next),
+                match sent {
+                    Some(packet) => self.network.insert(packet),
+                    None => self.network,
+                },
+            );
+            after.next_with_action(self, SystemAction::Host { id, action, sent, received_from })
+                && after.next(self)
+        }),
+    {
+        let after = SpecState::from_parts(
+            self.host_states.insert(id, next),
+            match sent {
+                Some(packet) => self.network.insert(packet),
+                None => self.network,
+            },
+        );
+        let label = SystemAction::Host { id, action, sent, received_from };
+        assert(after.next_with_action(self, label));
+    }
+
     pub(super) proof fn packet_discard_stutters(
         self, prev: Self, id: HostID, action: HostAction, sent: Option<Packet>,
     )

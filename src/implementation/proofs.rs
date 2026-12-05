@@ -53,7 +53,7 @@ pub(super) proof fn failure_refines_step(
         (states.contains_key(first) && states.index(first).is_live())
             || (states.contains_key(second) && states.index(second).is_live())
             || (states.contains_key(third) && states.index(third).is_live()),
-    ensures next.step(&previous, states, None, None),
+    ensures next.step_with_action(&previous, states, hosts::HostAction::Fail, None),
 {
     let successors = next.successors();
     let after = states.insert(next.id(), next);
