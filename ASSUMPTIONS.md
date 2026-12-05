@@ -4,9 +4,11 @@ This file records conditions that the Chord model and its proofs rely on, includ
 
 ## Request and rectify trigger IDs survive failure and rejoin
 
-Each `RingPosition` keeps its `next_request_id` across failures and rejoins. `SpecState::init` and `HostState::init` require an empty `pending_request`, a zero `next_request_id`, and an empty set of handled rectify triggers for bootstrap and first registration. Bootstrap has an empty network, so a host with a pending request could wait for a reply to a request it never sent. A host uses the current ID when sending a request or a `RectifyTrigger` and advances the shared counter. Failure and rejoin clear `pending_request` and preserve the counter. An implementation must make the advanced counter durable before sending and preserve it when the same position becomes active again.
+Each `RingPosition` keeps its `next_request_id` across failures and rejoins. `SpecState::init` and `HostState::init` require an empty `pending_request`, a zero `next_request_id`, and an empty set of handled rectify triggers for bootstrap and first registration. Bootstrap has an empty network, so a host with a pending request could wait for a reply to a request it never sent. A host uses the current ID when sending a request or a `RectifyTrigger` and advances the shared counter. Failure and rejoin clear `pending_request` and preserve the counter and the handled-trigger set. An implementation must make the advanced counter durable before sending and preserve it when the same position becomes active again.
 
 Reply handlers match the sender and request ID against the pending request. Reusing an ID could let a delayed reply from before a failure match a new request to the same peer. The host model represents persistence through its state transitions, and `host_step_preserves_request_sequence` proves the counter never decreases across those transitions. `SpecState::next` applies each existing host's transition to its stored pre-state. [Host model](src/hosts.rs) · [Host proofs](src/hosts/proofs.rs) · [System transition](src/system.rs)
+
+The in-memory driver retains the host's counter and the full set of handled `(sender, trigger_id)` pairs across failure and rejoin. Recording the full set lets a delayed first delivery remain eligible after a higher ID has been handled. If advancing the checked executable `u64` counter fails, the event records a stutter and commits neither a host update nor a packet send. The executable refinement is for finite traces. Infinite stabilization fairness uses the model's unbounded counters. [Executable host](src/implementation/mod.rs) · [Driver](src/implementation/driver.rs)
 
 ## Timeouts detect dead peers
 
@@ -16,7 +18,7 @@ The caller supplies the host and request ID captured when scheduling a timer, an
 
 ## Packet delivery in the executable driver
 
-The driver exposes delivery by index into its append-only history of packets emitted by host steps. Indices stay valid after delivery, so a caller can model packet delay, reordering, duplication, and loss by choosing which entries to deliver and when. The model view maps this history to a set of sent packets, and the driver proof uses index membership to satisfy `SpecState::next`'s delivery guard. [Driver](src/implementation/driver.rs) · [Driver refinement proofs](src/implementation/proofs.rs) · [System transition](src/system.rs)
+The driver exposes delivery by index into its append-only history of packets emitted by host steps. Indices stay valid after delivery, so a caller can model packet delay, reordering, duplication, and loss by choosing which entries to deliver and when. The model view maps this history to a set of sent packets. Ghost state associates each history index with its original send edge. Handling or discarding a packet cites that edge and checks `SpecState::next_with_action`. An ignored event records `SystemAction::Stutter`. A matching reply can carry a delayed snapshot. [Driver](src/implementation/driver.rs) · [Driver refinement proofs](src/implementation/proofs.rs) · [System transition](src/system.rs)
 
 ## Failures covered by the host model
 

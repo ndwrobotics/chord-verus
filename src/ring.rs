@@ -22,6 +22,13 @@ impl HostID {
         Self { value: (value % (1u64 << M)) as u64 }
     }
 
+    pub(crate) proof fn from_in_range(value: u64)
+        requires value < (1u64 << M),
+        ensures Self::from_raw(value).value == value,
+    {
+        vstd::arithmetic::div_mod::lemma_small_mod(value as nat, (1u64 << M) as nat);
+    }
+
     pub(crate) open spec fn clockwise_next(self) -> Self {
         Self { value: ((self.value as int + 1) % ((1u64 << M) as int)) as u64 }
     }

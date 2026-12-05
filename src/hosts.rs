@@ -54,7 +54,7 @@ impl Packet {
         }
     }
 
-    pub(crate) closed spec fn rectify_trigger(self) -> Option<(HostID, nat)> {
+    pub(crate) open spec fn rectify_trigger(self) -> Option<(HostID, nat)> {
         match self.msg {
             Message::RectifyTrigger { trigger_id } => Some((self.src, trigger_id)),
             _ => None,
@@ -113,12 +113,12 @@ pub struct HostState {
     pub(crate) successors: Seq<HostID>,
     pub(crate) predecessor: HostID,
     /// The destination and message of an outstanding request.
-    pending_request: Option<(HostID, Message)>,
+    pub(crate) pending_request: Option<(HostID, Message)>,
     /// The next ID for a request or rectify trigger, including across failure and rejoin.
-    next_request_id: nat,
+    pub(crate) next_request_id: nat,
     /// Sender and trigger ID for every notification that started rectification here.
     /// Keeping the full history across failure and rejoin allows out-of-order delivery.
-    handled_rectify_triggers: Set<(HostID, nat)>,
+    pub(crate) handled_rectify_triggers: Set<(HostID, nat)>,
 }
 
 impl HostState {
@@ -170,7 +170,7 @@ impl HostState {
         }
     }
 
-    pub(crate) closed spec fn handled_rectify_trigger(&self, trigger: (HostID, nat)) -> bool {
+    pub(crate) open spec fn handled_rectify_trigger(&self, trigger: (HostID, nat)) -> bool {
         self.handled_rectify_triggers.contains(trigger)
     }
 
@@ -216,7 +216,7 @@ impl HostState {
             // TODO existence of a live host can probably be proven elsewhere as a lemma
     }
 
-    pub(crate) closed spec fn has_initial_request_state(&self) -> bool {
+    pub(crate) open spec fn has_initial_request_state(&self) -> bool {
         self.pending_request.is_none() && self.next_request_id == 0
             && self.handled_rectify_triggers.is_empty()
     }
@@ -230,14 +230,14 @@ impl HostState {
     }
 
     /// Checks positions supplied by the initial state or by host registration.
-    pub(crate) closed spec fn has_valid_positions(&self) -> bool {
+    pub(crate) open spec fn has_valid_positions(&self) -> bool {
         self.id.well_formed()
             && self.predecessor.well_formed()
             && forall |i: int| 0 <= i < self.successors.len()
                 ==> (#[trigger] self.successors[i]).well_formed()
     }
 
-    pub(crate) closed spec fn init(&self) -> bool {
+    pub(crate) open spec fn init(&self) -> bool {
         !self.is_live && self.has_initial_request_state() && self.has_valid_positions()
     }
 
@@ -290,13 +290,13 @@ impl HostState {
     }
 
     /// Number the notification from the same sequence as requests, without opening a pending request.
-    spec fn send_rectify_trigger(&self, dst: HostID) -> (Self, Option<Packet>) {
+    pub(crate) open spec fn send_rectify_trigger(&self, dst: HostID) -> (Self, Option<Packet>) {
         let msg = Message::RectifyTrigger { trigger_id: self.next_request_id };
         let next = Self { next_request_id: self.next_request_id + 1, ..*self };
         (next, Some(Packet { src: self.id, dst, msg }))
     }
 
-    spec fn stabilize_from_successor_req(&self) -> Option<(Self, Option<Packet>)> {
+    pub(crate) open spec fn stabilize_from_successor_req(&self) -> Option<(Self, Option<Packet>)> {
         if self.is_live && self.pending_request.is_none() && self.successors.len() > 0 {
             Some(self.send_request(
                 self.successors[0],
@@ -399,7 +399,7 @@ impl HostState {
     }
 
     /// Record the trigger in the same step that starts the query to the current predecessor.
-    spec fn rectification_request(
+    pub(crate) open spec fn rectification_request(
         &self,
         candidate: HostID,
         dst: HostID,
@@ -504,7 +504,7 @@ impl HostState {
     }
 
     /// Checks the selected action against the host transition.
-    pub(crate) closed spec fn step_with_action(
+    pub(crate) open spec fn step_with_action(
         &self,
         prev: &Self,
         hosts_before: Map<HostID, HostState>,
@@ -561,7 +561,7 @@ impl HostState {
         }
     }
 
-    spec fn is_stale_reply(&self, packet: Packet) -> bool {
+    pub(crate) open spec fn is_stale_reply(&self, packet: Packet) -> bool {
         let request = match packet.msg {
             Message::StabilizeFromSuccessorReply { request_id, .. } =>
                 Some(Message::StabilizeFromSuccessorReq { request_id }),

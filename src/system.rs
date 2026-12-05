@@ -20,12 +20,12 @@ mod topology;
 verus! {
 
 
-ghost struct SpecState {
+pub(crate) ghost struct SpecState {
     pub host_states: Map<HostID, HostState>,
     pub network: Set<Packet>
 }
 
-ghost enum SystemAction {
+pub(crate) ghost enum SystemAction {
     Stutter,
     Register { id: HostID },
     Host {
@@ -38,21 +38,38 @@ ghost enum SystemAction {
 }
 
 impl SystemAction {
-    spec fn sent_packet(self) -> Option<Packet> {
+    pub(crate) open spec fn sent_packet(self) -> Option<Packet> {
         match self {
             Self::Host { sent, .. } => sent,
             _ => None,
+        }
+    }
+
+    /// Checks the send edge cited by a driver action that handles or discards a packet.
+    pub(crate) open spec fn has_valid_origin(
+        self, edge: nat, actions: spec_fn(nat) -> SystemAction,
+    ) -> bool {
+        match self {
+            Self::Host { action, received_from, .. } => {
+                match (action.received_packet(), received_from) {
+                    (Some(packet), Some(origin)) =>
+                        origin < edge && actions(origin).sent_packet() == Some(packet),
+                    (None, None) => true,
+                    _ => false,
+                }
+            },
+            _ => true,
         }
     }
 }
 
 impl SpecState {
 
-    pub(crate) closed spec fn from_parts(host_states: Map<HostID, HostState>, network: Set<Packet>) -> Self {
+    pub(crate) open spec fn from_parts(host_states: Map<HostID, HostState>, network: Set<Packet>) -> Self {
         Self { host_states, network }
     }
 
-    spec fn is_member(self, id: HostID) -> bool {
+    pub(crate) open spec fn is_member(self, id: HostID) -> bool {
         self.host_states.contains_key(id) && self.host_states.index(id).is_live()
     }
 
@@ -124,7 +141,7 @@ impl SpecState {
         }
     }
 
-    spec fn init(self) -> bool {
+    pub(crate) closed spec fn init(self) -> bool {
         self.host_states.len() == R + 1
             && self.network.is_empty()
             && self.invariant()
@@ -167,13 +184,13 @@ impl SpecState {
     }
 
     /// The state-only view of the action-labeled transition.
-    spec fn next(self, prev: SpecState) -> bool {
+    pub(crate) closed spec fn next(self, prev: SpecState) -> bool {
         exists |label: SystemAction| #[trigger] self.next_with_action(prev, label)
     }
 
     /// Checks the selected action against the state transition.
     /// The execution checks the receive's send index separately.
-    spec fn next_with_action(self, prev: Self, action: SystemAction) -> bool {
+    pub(crate) closed spec fn next_with_action(self, prev: Self, action: SystemAction) -> bool {
         match action {
             SystemAction::Stutter => self == prev,
             SystemAction::Register { id } => self.registers_host(prev, id),
