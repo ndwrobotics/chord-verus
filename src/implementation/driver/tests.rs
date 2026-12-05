@@ -247,7 +247,9 @@ fn lookup_from_every_member_on_a_non_bootstrap_ring() {
         );
     }
     hosts.insert(14, HostState::inactive(HostID::new(14)));
+    hosts.insert(modulus + 4, HostState::inactive(HostID::new(4)));
     let driver = Driver::new(hosts);
+    let router = driver.snapshot_router();
 
     for start in ids.map(HostID::new) {
         for (key, expected) in [
@@ -259,14 +261,16 @@ fn lookup_from_every_member_on_a_non_bootstrap_ring() {
             (modulus - 1, 4),             // Wraparound, high side.
             (modulus - 10, modulus - 10), // Exact hit near the top of the ring.
         ] {
-            assert_eq!(
-                driver.lookup(start, HostID::new(key)).map(|id| id.value),
-                Some(expected),
-            );
+            let key = HostID::new(key);
+            let successor_owner = driver.lookup(start, key).map(|id| id.value);
+            assert_eq!(successor_owner, Some(expected));
+            assert_eq!(router.lookup(start, key).map(|id| id.value), successor_owner);
         }
     }
 
     for start in [14, 15].map(HostID::new) {
-        assert!(driver.lookup(start, HostID::new(4)).is_none());
+        let key = HostID::new(4);
+        assert!(driver.lookup(start, key).is_none());
+        assert!(router.lookup(start, key).is_none());
     }
 }

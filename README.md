@@ -41,6 +41,15 @@ A Verus model of Chord ring maintenance, written in Rust.
 - Verus checks that the driver's bounded first-successor walk resolves a key to
   its unique live owner from any live start on an ideal ring.
   [Ownership specification](src/system/routing.rs) · [Driver lookup](src/implementation/driver/routing.rs)
+- Verus checks that `Driver::snapshot_router` builds all `M` fingers for each
+  live member and that finger lookup from any live start returns the same unique
+  owner as successor lookup. The walk takes the highest usable cached finger or
+  follows the immediate successor, with the same registered-position hop bound.
+  The router borrows the ideal driver for repeated read-only queries. The cache
+  is built eagerly with successor lookups. A regression exercises wraparound and
+  reaches an exact key in 6 hops where successor lookup takes 111.
+  [Finger cache and lookup](src/implementation/driver/routing/fingers.rs) ·
+  [Chord routing algorithm](https://pdos.csail.mit.edu/archive/6.824-2012/papers/stoica-chord.pdf)
 - [`src/implementation/`](src/implementation/) is a scaffold for the executable
   protocol and its refinement proofs.
 

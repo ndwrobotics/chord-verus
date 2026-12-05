@@ -52,6 +52,16 @@ impl SpecState {
     {
     }
 
+    pub(crate) proof fn ideal_predecessor(self, member: HostID)
+        requires self.is_ideal(), self.is_member(member),
+        ensures
+            self.is_member(self.host_states.index(member).predecessor()),
+            (forall |other: HostID| #[trigger] between(
+                self.host_states.index(member).predecessor(), other, member,
+            ) ==> !self.is_member(other)),
+    {
+    }
+
     /// The driver's four ordered bootstrap positions already form an ideal ring.
     pub(crate) proof fn four_node_ring_is_ideal(self, a: HostID, b: HostID, c: HostID, d: HostID)
         requires
