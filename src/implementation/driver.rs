@@ -205,7 +205,7 @@ impl Driver {
                 Event::Stabilize => host.stabilize_from_successor_req(),
                 Event::Timeout { request_id } => timer_transition(host, states, request_id),
                 Event::Deliver { sent_index } if sent_index < self.sent_packets().len() =>
-                    packet_transition(host, self.sent_packets()[sent_index as int].model()),
+                    packet_transition(host, states, self.sent_packets()[sent_index as int].model()),
                 Event::Join { contact } => match host.join(states, contact) {
                     Some(next) => Some((next, None)),
                     None => None,
@@ -412,9 +412,9 @@ impl Driver {
                     received_from = Some(edge);
                     action = HostAction::HandlePacket { packet: packet.model() };
                 }
-                let delivery = host.receive(packet);
+                let delivery = host.receive(&self.hosts, packet);
                 assert(refines_delivery(delivery, *host, states, packet.model()));
-                assert(executes_delivery(delivery, host.model(), packet.model()));
+                assert(executes_delivery(delivery, host.model(), states, packet.model()));
                 match delivery {
                     Ok(Delivery::Handled(next, sent)) => {
                         assert(refines_step(Ok(Some((next, sent))), *host, states, action));

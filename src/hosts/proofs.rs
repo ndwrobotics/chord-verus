@@ -358,6 +358,64 @@ impl HostState {
     {
     }
 
+    pub(crate) proof fn live_step_preserves_live_successor(
+        &self, prev: &Self, hosts_before: Map<HostID, HostState>, received: Option<Packet>,
+        sent: Option<Packet>,
+    )
+        requires
+            prev.is_live(), self.is_live(),
+            self.step(prev, hosts_before, received, sent),
+            has_live_successor(hosts_before, prev.successors()),
+        ensures has_live_successor(hosts_before, self.successors()),
+    {
+        if self.successors() != prev.successors() {
+            let action = choose |action: HostAction| {
+                !action.is_discard() && action.received_packet() == received
+                    && #[trigger] self.step_with_action(prev, hosts_before, action, sent)
+            };
+            if action is Timeout {
+                broadcast use vstd::seq::group_seq_axioms;
+
+                let old = prev.successors();
+                let live = choose |id: HostID| #[trigger] old.contains(id)
+                    && hosts_before.contains_key(id) && hosts_before.index(id).is_live();
+                let index = old.lemma_contains_to_index(live);
+                assert(self.successors() == old.skip(1).push(old.last().clockwise_next()));
+                assert(!hosts_before.contains_key(old[0]) || !hosts_before.index(old[0]).is_live());
+                assert(index > 0);
+                assert(self.successors()[index - 1] == live);
+                assert(self.successors().contains(live));
+            }
+        }
+    }
+
+    /// An unusable matching stabilization reply leaves a query eligible for timeout.
+    pub(crate) proof fn unusable_stabilization_reply_can_timeout(
+        &self, hosts_before: Map<HostID, HostState>, packet: Packet,
+    )
+        requires
+            self.is_live(), packet.dst == self.id(),
+            self.successors().len() > 0,
+            !self.is_stale_reply(packet),
+            packet.stabilization_reply() matches Some((peer, snapshot))
+                && !has_live_successor(hosts_before, seq![peer] + snapshot.take((R - 1) as int)),
+            packet.msg is StabilizeFromSuccessorReply ==> packet.src == self.successors()[0],
+        ensures
+            self.handle_timeout(hosts_before).is_some(),
+            forall |next: HostState, sent: Option<Packet>|
+                !#[trigger] next.step_with_action(
+                    self, hosts_before, HostAction::HandlePacket { packet }, sent,
+                ),
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let (peer, snapshot) = packet.stabilization_reply().unwrap();
+        let successors = seq![peer] + snapshot.take((R - 1) as int);
+        assert(seq![peer][0] == peer);
+        assert(successors[0] == peer);
+        assert(successors.contains(peer));
+    }
+
     pub(crate) proof fn live_first_successor_moves_closer(
         &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
     )
@@ -488,6 +546,8 @@ proof fn successor_timeout_retries_across_wraparound() {
 }
 
 proof fn stabilize_from_successor_across_wraparound() {
+    broadcast use vstd::seq::group_seq_axioms;
+
     assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
     let first = HostID { value: 2 };
     let candidate = HostID { value: 0 };
@@ -513,6 +573,11 @@ proof fn stabilize_from_successor_across_wraparound() {
         handled_rectify_triggers: Set::empty(),
     };
 
+    let live_successor = Map::empty().insert(first, successor);
+    let refreshed = seq![first] + successor.successors.take((R - 1) as int);
+    assert(refreshed =~= seq![first, second, third]);
+    assert(refreshed.contains(first));
+    assert(has_live_successor(live_successor, refreshed));
     let (waiting, sent) = host.stabilize_from_successor_req().unwrap();
     let request = sent.unwrap();
     let reply = successor.stabilize_from_successor_response(request.src, request.dst, 0).unwrap();
@@ -521,7 +586,7 @@ proof fn stabilize_from_successor_across_wraparound() {
         &successor, Map::empty(), HostAction::HandlePacket { packet: request }, Some(reply),
     ));
     let (next, sent) = waiting.stabilize_from_successor_update(
-        reply.src, reply.dst, 0, successor.successors, successor.predecessor,
+        live_successor, reply.src, reply.dst, 0, successor.successors, successor.predecessor,
     ).unwrap();
 
     assert(next.successors =~= seq![first, second, third]);
@@ -531,7 +596,7 @@ proof fn stabilize_from_successor_across_wraparound() {
         dst: candidate,
         msg: Message::StabilizeFromPredecessorReq { request_id: 1 },
     }));
-    assert(next.step_with_action(&waiting, Map::empty(), HostAction::HandlePacket { packet: reply }, sent));
+    assert(next.step_with_action(&waiting, live_successor, HostAction::HandlePacket { packet: reply }, sent));
     assert(next.pending_request == Some((candidate, sent.unwrap().msg)));
 
     let (timed_out, notification) = next.handle_timeout(Map::empty()).unwrap();
@@ -549,15 +614,20 @@ proof fn stabilize_from_successor_across_wraparound() {
     assert(closer.step_with_action(
         &closer, Map::empty(), HostAction::HandlePacket { packet: follow_up }, Some(reply),
     ));
+    next.unusable_stabilization_reply_can_timeout(Map::empty(), reply);
+    let adopted = seq![candidate] + closer.successors.take((R - 1) as int);
+    assert(adopted =~= seq![candidate, first, second]);
+    assert(adopted.contains(first));
+    assert(has_live_successor(live_successor, adopted));
     let (stabilized, notification) = next.stabilize_from_predecessor_update(
-        reply.src, reply.dst, 1, closer.successors,
+        live_successor, reply.src, reply.dst, 1, closer.successors,
     ).unwrap();
     assert(stabilized.successors =~= seq![candidate, first, second]);
     assert(stabilized.pending_request.is_none());
     let trigger = Packet { src: host.id, dst: candidate, msg: Message::RectifyTrigger { trigger_id: 2 } };
     assert(notification == Some(trigger));
     assert(stabilized.step_with_action(
-        &next, Map::empty(), HostAction::HandlePacket { packet: reply }, Some(trigger),
+        &next, live_successor, HostAction::HandlePacket { packet: reply }, Some(trigger),
     ));
 
     let successor = HostState { predecessor: host.id, ..successor };
@@ -565,7 +635,7 @@ proof fn stabilize_from_successor_across_wraparound() {
     let trigger = Packet { src: host.id, dst: successor.id, msg: Message::RectifyTrigger { trigger_id: 1 } };
     let idle = HostState { successors: next.successors, pending_request: None, next_request_id: 2, ..waiting };
     assert(idle.step_with_action(
-        &waiting, Map::empty(), HostAction::HandlePacket { packet: reply }, Some(trigger),
+        &waiting, live_successor, HostAction::HandlePacket { packet: reply }, Some(trigger),
     ));
 
     let (waiting_again, sent_again) = idle.stabilize_from_successor_req().unwrap();
@@ -573,14 +643,14 @@ proof fn stabilize_from_successor_across_wraparound() {
     assert(waiting_again.step_with_action(&idle, Map::empty(), HostAction::StartStabilize, Some(request_again)));
     assert(request_again.msg == (Message::StabilizeFromSuccessorReq { request_id: 2 }));
     assert forall |following: HostState, outgoing: Option<Packet>|
-        !following.step(&waiting_again, Map::empty(), Some(reply), outgoing) by {};
+        !following.step(&waiting_again, live_successor, Some(reply), outgoing) by {};
     let reply_again = successor.stabilize_from_successor_response(
         request_again.src, request_again.dst, 2,
     ).unwrap();
     let idle_again = HostState { pending_request: None, next_request_id: 4, ..waiting_again };
     let trigger_again = Packet { msg: Message::RectifyTrigger { trigger_id: 3 }, ..trigger };
     assert(idle_again.step_with_action(
-        &waiting_again, Map::empty(), HostAction::HandlePacket { packet: reply_again }, Some(trigger_again),
+        &waiting_again, live_successor, HostAction::HandlePacket { packet: reply_again }, Some(trigger_again),
     ));
 }
 

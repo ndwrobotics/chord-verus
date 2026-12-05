@@ -25,10 +25,11 @@ A Verus model of Chord ring maintenance, written in Rust.
   `OrderedSuccessorLists` for fixed-length lists, and implies `AtLeastOneRing`,
   `AtMostOneRing`, `OrderedRing`, and `ConnectedAppendages`.
   [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
-- Verus checks initialization from `SpecState::init`, join preservation for
-  valid labeled traces, and non-join preservation when list-changing
-  stabilization replies carry the current successor list of a live peer.
-  Preservation for unrestricted stabilization replies remains open.
+- Verus checks `OneLiveSuccessor` on every valid labeled trace. Both stabilization
+  reply handlers require at least one live entry in the list they would install.
+  Verus also checks initialization, join preservation, and full non-join
+  preservation when list-changing replies carry the current successor list of
+  a live peer. `SufficientPrincipals` preservation for earlier snapshots remains open.
   [Preservation proof](src/system/preservation.rs) · [Proof obligations](TODO.md)
 - Verus checks that each rectify trigger is handled at most once and that,
   after membership stabilizes, eventually every predecessor installed by

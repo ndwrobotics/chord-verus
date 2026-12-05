@@ -421,3 +421,78 @@ fn driver_meets_logical_deadlines_through_repair_and_rejoin() {
         }
     }
 }
+
+#[test]
+fn delayed_stabilization_replies_cannot_strand_a_live_member() {
+    fn apply(driver: &mut Driver, actor: u64, event: Event) -> Option<usize> {
+        match driver.step(HostID::new(actor), event).unwrap() {
+            Outcome::Applied { sent_index } => sent_index,
+            other => panic!("node {actor}: {other:?}"),
+        }
+    }
+
+    fn deliver(driver: &mut Driver, index: usize) -> Option<usize> {
+        let recipient = driver.history[index].dst.value;
+        apply(driver, recipient, Event::Deliver { sent_index: index })
+    }
+
+    fn stabilize(driver: &mut Driver, actor: u64) {
+        let mut pending = apply(driver, actor, Event::Stabilize);
+        while let Some(index) = pending {
+            pending = deliver(driver, index);
+        }
+    }
+
+    for learn_first_successor_early in [true, false] {
+        let mut driver = Driver::bootstrap();
+        let owner = HostID::new(0);
+        let mut candidate_query = None;
+        for (joining, contact) in [(5, 0), (6, 5), (7, 6)] {
+            apply(&mut driver, joining, Event::Register);
+            apply(&mut driver, joining, Event::Join { contact: HostID::new(contact) });
+            stabilize(&mut driver, joining);
+            if contact != 0 || learn_first_successor_early {
+                stabilize(&mut driver, contact);
+            } else {
+                // Query node 10 while 5 is still its predecessor, then delay the query to 5.
+                let query = apply(&mut driver, owner.value, Event::Stabilize).unwrap();
+                let reply = deliver(&mut driver, query).unwrap();
+                candidate_query = deliver(&mut driver, reply);
+                assert!(candidate_query.is_some());
+            }
+        }
+        stabilize(&mut driver, 5);
+        assert_eq!(driver.hosts[&5].successors.map(|id| id.value), [6, 7, 10]);
+
+        let query = candidate_query.unwrap_or_else(|| {
+            apply(&mut driver, owner.value, Event::Stabilize).unwrap()
+        });
+        let request = driver.history[query];
+        assert_eq!(request.dst.value, 5);
+        let request_id = match request.msg {
+            Message::StabilizeFromSuccessorReq { request_id } if learn_first_successor_early => request_id,
+            Message::StabilizeFromPredecessorReq { request_id } if !learn_first_successor_early => request_id,
+            _ => panic!("unexpected stabilization query"),
+        };
+        let reply = deliver(&mut driver, query).unwrap();
+        for failed in [5, 6, 7] {
+            apply(&mut driver, failed, Event::Fail);
+        }
+        let before = driver.hosts[&owner.value].successors.map(|id| id.value);
+        let history_len = driver.history.len();
+        assert!(matches!(
+            driver.step(owner, Event::Deliver { sent_index: reply }).unwrap(),
+            Outcome::Ignored
+        ));
+        assert_eq!(driver.hosts[&owner.value].successors.map(|id| id.value), before);
+        assert_eq!(driver.history.len(), history_len);
+        assert_eq!(driver.hosts[&owner.value].pending_request.unwrap().0.value, 5);
+
+        // The timeout falls back to node 10 in either path.
+        let sent = apply(&mut driver, owner.value, Event::Timeout { request_id }).unwrap();
+        assert_eq!(driver.hosts[&owner.value].successors[0].value, 10);
+        assert_eq!(driver.history[sent].dst.value, 10);
+        let pending_peer = driver.hosts[&owner.value].pending_request.map(|(peer, _)| peer.value);
+        assert_eq!(pending_peer, learn_first_successor_early.then_some(10));
+    }
+}

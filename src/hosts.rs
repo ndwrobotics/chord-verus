@@ -11,6 +11,13 @@ verus! {
 
 pub const R: usize = 3; // Successor list length
 
+pub(crate) open spec fn has_live_successor(
+    hosts: Map<HostID, HostState>, successors: Seq<HostID>,
+) -> bool {
+    exists |id: HostID| #[trigger] successors.contains(id)
+        && hosts.contains_key(id) && hosts.index(id).is_live()
+}
+
 pub enum Message {
     Empty,
     StabilizeFromSuccessorReq { request_id: nat },
@@ -331,19 +338,22 @@ impl HostState {
     /// Refreshes the successor list, then queries a closer candidate or notifies the successor.
     pub(crate) open spec fn stabilize_from_successor_update(
         &self,
+        hosts_before: Map<HostID, HostState>,
         src: HostID,
         dst: HostID,
         request_id: nat,
         succ_list: Seq<HostID>,
         prdc: HostID,
     ) -> Option<(Self, Option<Packet>)> {
+        let successors = seq![src] + succ_list.take((R - 1) as int);
         if self.is_live && dst == self.id
             && self.successors.len() > 0 && src == self.successors[0]
             && succ_list.len() == R
             && self.pending_request == Some((src, Message::StabilizeFromSuccessorReq { request_id }))
+            && has_live_successor(hosts_before, successors)
         {
             let next = Self {
-                successors: seq![src] + succ_list.take((R - 1) as int),
+                successors,
                 pending_request: None,
                 ..*self
             };
@@ -379,16 +389,19 @@ impl HostState {
 
     pub(crate) open spec fn stabilize_from_predecessor_update(
         &self,
+        hosts_before: Map<HostID, HostState>,
         src: HostID,
         dst: HostID,
         request_id: nat,
         succ_list: Seq<HostID>,
     ) -> Option<(Self, Option<Packet>)> {
+        let successors = seq![src] + succ_list.take((R - 1) as int);
         if self.is_live && dst == self.id && succ_list.len() == R
             && self.pending_request == Some((src, Message::StabilizeFromPredecessorReq { request_id }))
+            && has_live_successor(hosts_before, successors)
         {
             let next = Self {
-                successors: seq![src] + succ_list.take((R - 1) as int),
+                successors,
                 pending_request: None,
                 ..*self
             };
@@ -526,7 +539,7 @@ impl HostState {
                         && prev.stabilize_from_successor_response(src, dst, request_id) == sent
                 },
                 Message::StabilizeFromSuccessorReply { request_id, succ_list, prdc } => {
-                    prev.stabilize_from_successor_update(src, dst, request_id, succ_list, prdc)
+                    prev.stabilize_from_successor_update(hosts_before, src, dst, request_id, succ_list, prdc)
                         == Some((*self, sent))
                 },
                 Message::StabilizeFromPredecessorReq { request_id } => {
@@ -534,7 +547,7 @@ impl HostState {
                         && prev.stabilize_from_predecessor_response(src, dst, request_id) == sent
                 },
                 Message::StabilizeFromPredecessorReply { request_id, succ_list } => {
-                    prev.stabilize_from_predecessor_update(src, dst, request_id, succ_list)
+                    prev.stabilize_from_predecessor_update(hosts_before, src, dst, request_id, succ_list)
                         == Some((*self, sent))
                 },
                 Message::RectifyTrigger { trigger_id } => {

@@ -192,18 +192,18 @@ pub(crate) open spec fn reply_transition(
 }
 
 pub(crate) open spec fn packet_transition(
-    previous: hosts::HostState, packet: hosts::Packet,
+    previous: hosts::HostState, states: Map<HostID, hosts::HostState>, packet: hosts::Packet,
 ) -> Option<(hosts::HostState, Option<hosts::Packet>)> {
     let hosts::Packet { src, dst, msg } = packet;
     match msg {
         hosts::Message::StabilizeFromSuccessorReq { request_id } =>
             reply_transition(previous, previous.stabilize_from_successor_response(src, dst, request_id)),
         hosts::Message::StabilizeFromSuccessorReply { request_id, succ_list, prdc } =>
-            previous.stabilize_from_successor_update(src, dst, request_id, succ_list, prdc),
+            previous.stabilize_from_successor_update(states, src, dst, request_id, succ_list, prdc),
         hosts::Message::StabilizeFromPredecessorReq { request_id } =>
             reply_transition(previous, previous.stabilize_from_predecessor_response(src, dst, request_id)),
         hosts::Message::StabilizeFromPredecessorReply { request_id, succ_list } =>
-            previous.stabilize_from_predecessor_update(src, dst, request_id, succ_list),
+            previous.stabilize_from_predecessor_update(states, src, dst, request_id, succ_list),
         hosts::Message::RectifyTrigger { trigger_id } => previous.rectification_request(src, dst, trigger_id),
         hosts::Message::RectifyRequest { request_id, candidate } =>
             reply_transition(previous, previous.rectification_response(src, dst, request_id, candidate)),
@@ -240,12 +240,13 @@ pub(crate) open spec fn executes(
 }
 
 pub(crate) open spec fn executes_delivery(
-    result: Result<Delivery, CounterExhausted>, previous: hosts::HostState, packet: hosts::Packet,
+    result: Result<Delivery, CounterExhausted>, previous: hosts::HostState,
+    states: Map<HostID, hosts::HostState>, packet: hosts::Packet,
 ) -> bool {
     if let Some(reason) = discard_reason(previous, packet) {
         result matches Ok(Delivery::Discarded(actual)) && actual == reason
     } else {
-        let expected = packet_transition(previous, packet);
+        let expected = packet_transition(previous, states, packet);
         match result {
             Ok(Delivery::Handled(next, sent)) => executes(Ok(Some((next, sent))), expected),
             Ok(Delivery::Ignored) => expected.is_none(),

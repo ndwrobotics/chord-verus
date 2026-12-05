@@ -273,6 +273,7 @@ impl HostState {
     /// Refreshes the list and either queries a closer candidate or notifies the successor.
     fn stabilize_from_successor_update(
         &self,
+        hosts_before: &HashMap<u64, Self>,
         src: HostID,
         request_id: u64,
         succ_list: [HostID; R],
@@ -280,7 +281,9 @@ impl HostState {
     ) -> (result: EventResult)
         requires self.is_live,
         ensures executes(result,
-            self.model().stabilize_from_successor_update(src, self.id, request_id as nat, succ_list@, prdc),
+            self.model().stabilize_from_successor_update(
+                model_hosts(hosts_before@), src, self.id, request_id as nat, succ_list@, prdc,
+            ),
         ),
     {
         if src.value != self.successors[0].value {
@@ -292,8 +295,13 @@ impl HostState {
             _ => return Ok(None),
         }
 
+        let successors = prepend_successor(src, succ_list);
+        if !has_live_successor(hosts_before, successors) {
+            return Ok(None);
+        }
+
         let next = Self {
-            successors: prepend_successor(src, succ_list),
+            successors,
             pending_request: None,
             ..self.copy_state()
         };
@@ -340,11 +348,11 @@ impl HostState {
         self.handled_rectify_triggers.contains_key(&key)
     }
 
-    pub(crate) fn receive(&self, packet: Packet) -> (result: Result<Delivery, CounterExhausted>)
+    pub(crate) fn receive(&self, hosts_before: &HashMap<u64, Self>, packet: Packet)
+        -> (result: Result<Delivery, CounterExhausted>)
         ensures
-            executes_delivery(result, self.model(), packet.model()),
-            forall |states: Map<HostID, hosts::HostState>|
-                refines_delivery(result, *self, states, packet.model()),
+            executes_delivery(result, self.model(), model_hosts(hosts_before@), packet.model()),
+            refines_delivery(result, *self, model_hosts(hosts_before@), packet.model()),
     {
         if !self.is_live || packet.dst.value != self.id.value {
             return Ok(Delivery::Ignored);
@@ -357,19 +365,20 @@ impl HostState {
                 return Ok(Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger));
             }
         }
-        match self.handle_packet(packet) {
+        match self.handle_packet(hosts_before, packet) {
             Ok(Some((next, sent))) => Ok(Delivery::Handled(next, sent)),
             Ok(None) => Ok(Delivery::Ignored),
             Err(error) => Err(error),
         }
     }
 
-    fn handle_packet(&self, packet: Packet) -> (result: EventResult)
+    fn handle_packet(&self, hosts_before: &HashMap<u64, Self>, packet: Packet) -> (result: EventResult)
         requires self.is_live, packet.dst == self.id,
         ensures
-            executes(result, packet_transition(self.model(), packet.model())),
-            forall |states: Map<HostID, hosts::HostState>|
-                refines_step(result, *self, states, hosts::HostAction::HandlePacket { packet: packet.model() }),
+            executes(result, packet_transition(self.model(), model_hosts(hosts_before@), packet.model())),
+            refines_step(
+                result, *self, model_hosts(hosts_before@), hosts::HostAction::HandlePacket { packet: packet.model() },
+            ),
     {
         let src = packet.src;
         let reply = match packet.msg {
@@ -381,7 +390,7 @@ impl HostState {
                 }
             },
             Message::StabilizeFromSuccessorReply { request_id, succ_list, prdc } => {
-                return self.stabilize_from_successor_update(src, request_id, succ_list, prdc);
+                return self.stabilize_from_successor_update(hosts_before, src, request_id, succ_list, prdc);
             },
             Message::StabilizeFromPredecessorReq { request_id } => {
                 Message::StabilizeFromPredecessorReply { request_id, succ_list: self.successors }
@@ -393,8 +402,13 @@ impl HostState {
                     _ => return Ok(None),
                 }
 
+                let successors = prepend_successor(src, succ_list);
+                if !has_live_successor(hosts_before, successors) {
+                    return Ok(None);
+                }
+
                 let next = Self {
-                    successors: prepend_successor(src, succ_list),
+                    successors,
                     pending_request: None,
                     ..self.copy_state()
                 };
@@ -489,6 +503,29 @@ fn prepend_successor(src: HostID, successors: [HostID; R]) -> (out: [HostID; R])
     let out = [src, successors[0], successors[1]];
     assert(out@ =~= seq![src] + successors@.take((R - 1) as int));
     out
+}
+
+fn has_live_successor(hosts_before: &HashMap<u64, HostState>, successors: [HostID; R]) -> (live: bool)
+    ensures live == hosts::has_live_successor(model_hosts(hosts_before@), successors@),
+{
+    let [first, second, third] = successors;
+    let live = is_live_host(hosts_before, first)
+        || is_live_host(hosts_before, second)
+        || is_live_host(hosts_before, third);
+    proof {
+        broadcast use vstd::seq::group_seq_axioms;
+        assert(successors@ =~= seq![first, second, third]);
+        assert(successors@.contains(first));
+        assert(successors@.contains(second));
+        assert(successors@.contains(third));
+        if hosts::has_live_successor(model_hosts(hosts_before@), successors@) {
+            let id = choose |id: HostID| #[trigger] successors@.contains(id)
+                && model_hosts(hosts_before@).contains_key(id) && model_hosts(hosts_before@).index(id).is_live();
+            let i = successors@.lemma_contains_to_index(id);
+            assert(id == first || id == second || id == third);
+        }
+    }
+    live
 }
 
 fn rotate_successors(successors: [HostID; R]) -> (out: [HostID; R])

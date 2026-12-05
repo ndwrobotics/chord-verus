@@ -35,8 +35,9 @@ fn successor_reply_requires_the_pending_id() {
     let successor = HostID::new(20);
     let host = HostState::new(owner, [20, 30, 35].map(HostID::new), HostID::new(5));
     let peer = HostState::new(successor, [30, 40, 10].map(HostID::new), owner);
+    let hosts = HashMap::from([(successor.value, peer.copy_state())]);
     let (waiting, request) = host.stabilize_from_successor_req().unwrap().unwrap();
-    let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
+    let (_, reply) = peer.receive(&hosts, request.unwrap()).unwrap().expect_handled();
     let reply = reply.unwrap();
     let Message::StabilizeFromSuccessorReply {
         request_id,
@@ -56,11 +57,11 @@ fn successor_reply_requires_the_pending_id() {
         ..reply
     };
     assert!(matches!(
-        waiting.receive(stale).unwrap(),
+        waiting.receive(&hosts, stale).unwrap(),
         Delivery::Discarded(DiscardReason::StaleReply)
     ));
 
-    let (updated, notification) = waiting.receive(reply).unwrap().expect_handled();
+    let (updated, notification) = waiting.receive(&hosts, reply).unwrap().expect_handled();
     assert_eq!(updated.successors.map(|id| id.value), [20, 30, 40]);
     assert!(updated.pending_request.is_none());
     assert_eq!(updated.next_request_id, 2);
@@ -82,7 +83,9 @@ fn closer_candidate_requires_a_fresh_id() {
         ..HostState::new(owner, [10, 15, 20].map(HostID::new), HostID::new(25))
     };
     let (waiting, _) = host.stabilize_from_successor_req().unwrap().unwrap();
-    let result = waiting.receive(Packet {
+    let peer = HostState::new(successor, [15, 20, 25].map(HostID::new), candidate);
+    let hosts = HashMap::from([(successor.value, peer)]);
+    let result = waiting.receive(&hosts, Packet {
         src: successor,
         dst: owner,
         msg: Message::StabilizeFromSuccessorReply {
@@ -127,16 +130,17 @@ fn rectify_response_can_update_without_sending_a_packet() {
     let candidate = HostID::new(10);
     let host = HostState::new(owner, [30, 40, 50].map(HostID::new), predecessor);
     let peer = HostState::new(predecessor, [10, 20, 30].map(HostID::new), HostID::new(50));
+    let hosts = HashMap::from([(predecessor.value, peer.copy_state())]);
     let (waiting, request) = host
-        .receive(Packet {
+        .receive(&hosts, Packet {
             src: candidate,
             dst: owner,
             msg: Message::RectifyTrigger { trigger_id: 0 },
         })
         .unwrap()
         .expect_handled();
-    let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
-    let (next, sent) = waiting.receive(reply.unwrap()).unwrap().expect_handled();
+    let (_, reply) = peer.receive(&hosts, request.unwrap()).unwrap().expect_handled();
+    let (next, sent) = waiting.receive(&hosts, reply.unwrap()).unwrap().expect_handled();
 
     assert_eq!(next.predecessor.value, candidate.value);
     assert!(next.pending_request.is_none());
@@ -150,9 +154,13 @@ fn closer_stabilization_reply_and_timeout_choose_different_successors() {
     let host = HostState::new(owner, [30, 35, 45].map(HostID::new), HostID::new(50));
     let peer = HostState::new(successor, [40, 50, 60].map(HostID::new), candidate);
     let closer = HostState::new(candidate, [30, 40, 50].map(HostID::new), owner);
+    let hosts = HashMap::from([
+        (successor.value, peer.copy_state()),
+        (candidate.value, closer.copy_state()),
+    ]);
     let (waiting, request) = host.stabilize_from_successor_req().unwrap().unwrap();
-    let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
-    let (waiting_for_closer, query) = waiting.receive(reply.unwrap()).unwrap().expect_handled();
+    let (_, reply) = peer.receive(&hosts, request.unwrap()).unwrap().expect_handled();
+    let (waiting_for_closer, query) = waiting.receive(&hosts, reply.unwrap()).unwrap().expect_handled();
     let query = query.unwrap();
     assert_eq!(query.dst.value, candidate.value);
     assert!(matches!(
@@ -160,9 +168,9 @@ fn closer_stabilization_reply_and_timeout_choose_different_successors() {
         Message::StabilizeFromPredecessorReq { request_id: 1 }
     ));
 
-    let (_, reply) = closer.receive(query).unwrap().expect_handled();
+    let (_, reply) = closer.receive(&hosts, query).unwrap().expect_handled();
     let (updated, notification) = waiting_for_closer
-        .receive(reply.unwrap())
+        .receive(&hosts, reply.unwrap())
         .unwrap()
         .expect_handled();
     assert_eq!(updated.successors.map(|id| id.value), [0, 30, 40]);
@@ -184,16 +192,17 @@ fn rectify_requires_the_pending_candidate_and_excludes_arc_endpoints() {
     let host = HostState::new(owner, [10, 20, 30].map(HostID::new), predecessor);
     let peer = HostState::new(predecessor, [5, 10, 20].map(HostID::new), HostID::new(30));
 
+    let hosts = HashMap::from([(predecessor.value, peer.copy_state())]);
     for (candidate, expected_predecessor) in [(0, 0), (5, last), (last, last), (10, last)] {
         let (waiting, request) = host
-            .receive(Packet {
+            .receive(&hosts, Packet {
                 src: HostID::new(candidate),
                 dst: owner,
                 msg: Message::RectifyTrigger { trigger_id: 0 },
             })
             .unwrap()
             .expect_handled();
-        let (_, reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
+        let (_, reply) = peer.receive(&hosts, request.unwrap()).unwrap().expect_handled();
         let reply = reply.unwrap();
         let wrong_candidate = Packet {
             msg: Message::RectifyResponse {
@@ -203,11 +212,11 @@ fn rectify_requires_the_pending_candidate_and_excludes_arc_endpoints() {
             ..reply
         };
         assert!(matches!(
-            waiting.receive(wrong_candidate).unwrap(),
+            waiting.receive(&hosts, wrong_candidate).unwrap(),
             Delivery::Discarded(DiscardReason::StaleReply)
         ));
 
-        let (updated, sent) = waiting.receive(reply).unwrap().expect_handled();
+        let (updated, sent) = waiting.receive(&hosts, reply).unwrap().expect_handled();
         assert_eq!(
             updated.predecessor.value, expected_predecessor,
             "candidate {candidate}"
@@ -228,7 +237,7 @@ fn rejoin_keeps_request_ids_and_rejects_a_reply_from_before_failure() {
     let hosts = HashMap::from([(last, contact), (10, peer)]);
     let peer = &hosts[&10];
     let (waiting, request) = host.stabilize_from_successor_req().unwrap().unwrap();
-    let (_, old_reply) = peer.receive(request.unwrap()).unwrap().expect_handled();
+    let (_, old_reply) = peer.receive(&hosts, request.unwrap()).unwrap().expect_handled();
     let old_reply = old_reply.unwrap();
 
     assert!(waiting.fail(&contact_only).is_none());
@@ -236,7 +245,7 @@ fn rejoin_keeps_request_ids_and_rejects_a_reply_from_before_failure() {
     assert!(!failed.is_live);
     assert!(failed.pending_request.is_none());
     assert!(matches!(
-        failed.receive(old_reply).unwrap(),
+        failed.receive(&hosts, old_reply).unwrap(),
         Delivery::Ignored
     ));
     assert!(failed.join(&hosts, successor).is_none());
@@ -252,12 +261,12 @@ fn rejoin_keeps_request_ids_and_rejects_a_reply_from_before_failure() {
         Message::StabilizeFromSuccessorReq { request_id: 1 }
     ));
     assert!(matches!(
-        waiting.receive(old_reply).unwrap(),
+        waiting.receive(&hosts, old_reply).unwrap(),
         Delivery::Discarded(DiscardReason::StaleReply)
     ));
-    let (_, fresh_reply) = peer.receive(request).unwrap().expect_handled();
+    let (_, fresh_reply) = peer.receive(&hosts, request).unwrap().expect_handled();
     let (updated, _) = waiting
-        .receive(fresh_reply.unwrap())
+        .receive(&hosts, fresh_reply.unwrap())
         .unwrap()
         .expect_handled();
     assert!(updated.pending_request.is_none());
@@ -267,8 +276,9 @@ fn rejoin_keeps_request_ids_and_rejects_a_reply_from_before_failure() {
 fn rectify_timeout_can_replace_a_dead_predecessor_outside_the_arc() {
     let [owner, predecessor, candidate] = [20, 10, 5].map(HostID::new);
     let host = HostState::new(owner, [30, 40, 50].map(HostID::new), predecessor);
+    let hosts = HashMap::new();
     let (waiting, _) = host
-        .receive(Packet {
+        .receive(&hosts, Packet {
             src: candidate,
             dst: owner,
             msg: Message::RectifyTrigger { trigger_id: 0 },
@@ -295,29 +305,29 @@ fn rectify_triggers_survive_rejoin_and_allow_out_of_order_delivery() {
         msg: Message::RectifyTrigger { trigger_id },
     };
 
-    let (busy, _) = host.receive(trigger(9)).unwrap().expect_handled();
+    let (busy, _) = host.receive(&hosts, trigger(9)).unwrap().expect_handled();
     assert!(matches!(
-        busy.receive(trigger(9)).unwrap(),
+        busy.receive(&hosts, trigger(9)).unwrap(),
         Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
     ));
     assert!(matches!(
-        busy.receive(trigger(7)).unwrap(),
+        busy.receive(&hosts, trigger(7)).unwrap(),
         Delivery::Ignored
     ));
 
     let failed = busy.fail(&hosts).unwrap();
     let rejoined = failed.join(&hosts, sender).unwrap();
     assert!(matches!(
-        rejoined.receive(trigger(9)).unwrap(),
+        rejoined.receive(&hosts, trigger(9)).unwrap(),
         Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
     ));
-    let (waiting, query) = rejoined.receive(trigger(7)).unwrap().expect_handled();
+    let (waiting, query) = rejoined.receive(&hosts, trigger(7)).unwrap().expect_handled();
     assert!(matches!(
         query.unwrap().msg,
         Message::RectifyRequest { request_id: 1, .. }
     ));
     assert!(matches!(
-        waiting.receive(trigger(7)).unwrap(),
+        waiting.receive(&hosts, trigger(7)).unwrap(),
         Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
     ));
 }

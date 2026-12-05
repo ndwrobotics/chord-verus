@@ -1,7 +1,7 @@
 //! A stabilization reply can cross an unrelated action before it is handled.
 
 use super::{SpecExecution, SystemAction};
-use crate::{hosts::{HostAction, HostState}, ring::HostID, system::SpecState};
+use crate::{hosts::{has_live_successor, HostAction, HostState, R}, ring::HostID, system::SpecState};
 use vstd::prelude::*;
 
 verus! {
@@ -61,7 +61,13 @@ proof fn reply_delayed_by_another_hosts_stabilization() {
     assert(state_2.host_states.index(c).pending_request.is_none());
 
     // Tick 3: a handles b's reply, two ticks after it was sent.
-    let (ready_a, notification) = waiting_a.stabilize_from_successor_update(b, a, 0, host_b.successors(), a).unwrap();
+    let successors = seq![b] + host_b.successors().take((R - 1) as int);
+    assert(successors =~= seq![b, c, d]);
+    assert(successors.contains(b));
+    assert(has_live_successor(state_3.host_states, successors));
+    let (ready_a, notification) = waiting_a.stabilize_from_successor_update(
+        state_3.host_states, b, a, 0, host_b.successors(), a,
+    ).unwrap();
     let handle_reply = HostAction::HandlePacket { packet: reply };
     let step_3 = SystemAction::Host { id: a, action: handle_reply, sent: notification, received_from: Some(1) };
     state_3.label_host_step(a, ready_a, handle_reply, notification, Some(1));

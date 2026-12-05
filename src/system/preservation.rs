@@ -1,4 +1,4 @@
-use super::{SpecState, SystemAction};
+use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
     hosts::{HostAction, Packet, R},
     ring::{between, clockwise_order, consecutive_positions_skip_none, HostID},
@@ -7,7 +7,79 @@ use vstd::{prelude::*, set_lib::lemma_len_subset};
 
 verus! {
 
+impl SpecExecution {
+    /// This conjunct holds on every valid trace, including delayed replies.
+    pub(super) proof fn one_live_successor_holds_at(self, at: nat)
+        requires self.is_valid(),
+        ensures self.trace(at).one_live_successor(),
+        decreases at,
+    {
+        if at > 0 {
+            let prev = (at - 1) as nat;
+            self.one_live_successor_holds_at(prev);
+            assert(self.valid_step_at(prev));
+            self.trace(at).step_preserves_one_live_successor(self.trace(prev), (self.actions)(prev));
+        }
+    }
+}
+
 impl SpecState {
+    /// All labeled steps preserve a live successor for every live member.
+    proof fn step_preserves_one_live_successor(self, prev: Self, label: SystemAction)
+        requires prev.one_live_successor(), self.next_with_action(prev, label),
+        ensures self.one_live_successor(),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+
+        let changed = match label {
+            SystemAction::Stutter => return,
+            SystemAction::Register { id } => {
+                self.host_states.index(id).registration_is_inactive();
+                id
+            },
+            SystemAction::Host { id, action, sent, .. } => {
+                if action.is_discard() {
+                    self.packet_discard_stutters(prev, id, action, sent);
+                    return;
+                }
+                if prev.is_member(id) && !self.is_member(id) {
+                    // The failure guard establishes the post-state invariant.
+                    return;
+                }
+                if self.is_member(id) {
+                    let old = prev.host_states.index(id);
+                    let new = self.host_states.index(id);
+                    let successors = new.successors();
+                    if let HostAction::Join { contact } = action {
+                        assert(prev.is_member(contact));
+                        assert(successors == prev.host_states.index(contact).successors());
+                        assert(prev.has_live_successor(contact));
+                    } else {
+                        assert(prev.is_member(id));
+                        assert(prev.has_live_successor(id));
+                        new.action_projects_to_step(&old, prev.host_states, action, sent);
+                        new.live_step_preserves_live_successor(
+                            &old, prev.host_states, action.received_packet(), sent,
+                        );
+                    }
+                    let live = choose |live: HostID| successors.contains(live) && prev.is_member(live);
+                    assert(self.is_member(live));
+                    assert(self.has_live_successor(id));
+                }
+                id
+            },
+        };
+        assert forall |member: HostID| #[trigger] self.is_member(member)
+            implies self.has_live_successor(member) by {
+            if member != changed {
+                assert(prev.is_member(member));
+                let successors = prev.host_states.index(member).successors();
+                let live = choose |live: HostID| successors.contains(live) && prev.is_member(live);
+                assert(self.is_member(live));
+            }
+        }
+    }
+
     spec fn live_host_well_formed(self, id: HostID) -> bool {
         let host = self.host_states.index(id);
         let successors = host.successors();
