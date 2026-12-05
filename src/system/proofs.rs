@@ -1,7 +1,7 @@
 use super::{SpecState, SystemAction};
 use crate::{
     hosts::{HostAction, Packet},
-    ring::HostID,
+    ring::{between, HostID},
 };
 use vstd::prelude::*;
 
@@ -17,6 +17,62 @@ proof fn bootstrap_initializes_request_state(state: SpecState, id: HostID)
 }
 
 impl SpecState {
+    /// Four live nodes with clockwise successor lists form a valid bootstrap ring.
+    pub(crate) proof fn init_four_node_ring(self, a: HostID, b: HostID, c: HostID, d: HostID)
+        requires
+            a.value < b.value < c.value < d.value,
+            self.host_states.dom() == set![a, b, c, d],
+            self.network.is_empty(),
+            forall |id: HostID| #[trigger] self.host_states.contains_key(id) ==> {
+                let host = self.host_states.index(id);
+                host.id() == id && host.is_live()
+                    && host.has_initial_request_state() && host.has_valid_positions()
+            },
+            self.host_states.index(a).successors() == seq![b, c, d],
+            self.host_states.index(b).successors() == seq![c, d, a],
+            self.host_states.index(c).successors() == seq![d, a, b],
+            self.host_states.index(d).successors() == seq![a, b, c],
+        ensures self.init(),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::seq::group_seq_axioms;
+        broadcast use vstd::set::group_set_lemmas;
+
+        assert forall |member: HostID| #[trigger] self.is_member(member) implies
+            self.has_live_successor(member) by {
+            let successors = self.host_states.index(member).successors();
+            assert(member == a || member == b || member == c || member == d);
+            assert(successors[0] == a || successors[0] == b || successors[0] == c
+                || successors[0] == d);
+            assert(self.host_states.dom().contains(successors[0]));
+            assert(self.host_states.contains_key(successors[0]));
+            assert(self.is_member(successors[0]));
+            assert(successors.contains(successors[0]));
+        };
+        assert forall |candidate: HostID| #[trigger] self.host_states.contains_key(candidate) implies
+            self.is_principal(candidate) by {
+            assert(self.is_member(candidate));
+            assert forall |member: HostID| #[trigger] self.is_member(member) implies ({
+                let list = self.extended_successor_list(member);
+                forall |i: int| 0 <= i && i + 1 < list.len() ==>
+                    !#[trigger] between(list[i], candidate, list[i + 1])
+            }) by {
+                let list = self.extended_successor_list(member);
+                assert forall |i: int| 0 <= i && i + 1 < list.len() implies
+                    !#[trigger] between(list[i], candidate, list[i + 1]) by {
+                    let start = list[i];
+                    let end = list[i + 1];
+                    assert((start == a && end == b) || (start == b && end == c)
+                        || (start == c && end == d) || (start == d && end == a));
+                };
+            };
+        };
+        assert(self.principals() =~= self.host_states.dom());
+        assert(self.host_states.len() == 4);
+        assert(self.invariant());
+        assert(self.init());
+    }
+
     pub(crate) proof fn label_stutter(self)
         ensures self.next_with_action(self, SystemAction::Stutter), self.next(self),
     {

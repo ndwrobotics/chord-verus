@@ -141,7 +141,7 @@ impl SpecState {
         }
     }
 
-    spec fn init(self) -> bool {
+    pub(crate) closed spec fn init(self) -> bool {
         self.host_states.len() == R + 1
             && self.network.is_empty()
             && self.invariant()

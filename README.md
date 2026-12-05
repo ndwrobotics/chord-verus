@@ -38,8 +38,11 @@ A Verus model of Chord ring maintenance, written in Rust.
   assumptions. The proof establishes live first successors, correct first
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
-- [`src/implementation/`](src/implementation/) is a scaffold for the executable
-  protocol and its refinement proofs.
+- The [in-memory runner](src/implementation/runner.rs) constructs a four-node
+  ring whose initial state satisfies `SpecState::init`. It runs maintenance in
+  round-robin order, routing each emitted packet through the driver before
+  starting the next host's turn. Each runner step refines an action-labeled
+  system step.
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

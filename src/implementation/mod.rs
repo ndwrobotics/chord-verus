@@ -13,6 +13,7 @@ mod driver;
 mod proofs;
 #[cfg(verus_keep_ghost)]
 mod refinement;
+mod runner;
 #[cfg(test)]
 mod tests;
 #[cfg(verus_keep_ghost)]
@@ -89,8 +90,16 @@ fn trigger_key(sender: HostID, trigger_id: u64) -> (key: u128)
 }
 
 impl HostState {
-    /// Constructs a live host for bootstrap. System-wide bootstrap checks belong to the driver.
-    pub(crate) fn new(id: HostID, successors: [HostID; R], predecessor: HostID) -> Self {
+    /// Constructs a live host. The runner checks the system-wide bootstrap conditions.
+    pub(crate) fn new(id: HostID, successors: [HostID; R], predecessor: HostID) -> (host: Self)
+        ensures
+            host.model().id() == id,
+            host.model().successors() == successors@,
+            host.model().predecessor() == predecessor,
+            host.model().is_live(),
+            host.model().has_initial_request_state(),
+    {
+        broadcast use Set::lemma_map_by_contains;
         Self {
             id,
             is_live: true,

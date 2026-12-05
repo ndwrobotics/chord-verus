@@ -42,7 +42,7 @@ pub struct Packet {
 }
 
 impl Packet {
-    pub(crate) closed spec fn endpoints(self) -> (HostID, HostID) {
+    pub(crate) open spec fn endpoints(self) -> (HostID, HostID) {
         (self.src, self.dst)
     }
 
@@ -216,7 +216,7 @@ impl HostState {
             // TODO existence of a live host can probably be proven elsewhere as a lemma
     }
 
-    pub(crate) closed spec fn has_initial_request_state(&self) -> bool {
+    pub(crate) open spec fn has_initial_request_state(&self) -> bool {
         self.pending_request.is_none() && self.next_request_id == 0
             && self.handled_rectify_triggers.is_empty()
     }
@@ -230,7 +230,7 @@ impl HostState {
     }
 
     /// Checks positions supplied by the initial state or by host registration.
-    pub(crate) closed spec fn has_valid_positions(&self) -> bool {
+    pub(crate) open spec fn has_valid_positions(&self) -> bool {
         self.id.well_formed()
             && self.predecessor.well_formed()
             && forall |i: int| 0 <= i < self.successors.len()

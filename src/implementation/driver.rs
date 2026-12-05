@@ -96,14 +96,33 @@ impl Driver {
     }
 
     pub(crate) fn new(hosts: HashMap<u64, HostState>) -> (driver: Self)
-        ensures driver.actions().len() == 0, driver.valid_provenance(),
+        ensures
+            driver.actions().len() == 0,
+            driver.valid_provenance(),
+            driver.model() == SpecState::from_parts(model_hosts(hosts@), Set::empty()),
     {
-        Self {
+        let driver = Self {
             hosts,
             history: Vec::new(),
             actions: Ghost(Seq::empty()),
             send_edges: Ghost(Seq::empty()),
+        };
+        proof {
+            let projected = driver.history@.map_values(|packet: Packet| packet.model());
+            projected.to_set_ensures();
+            assert(model_history(driver.history@) =~= Set::empty());
         }
+        driver
+    }
+
+    pub(crate) fn sent_destination(&self, sent_index: usize) -> (destination: HostID)
+        requires self.valid_provenance(), sent_index < self.send_origins().len(),
+        ensures ({
+            let packet = self.actions()[self.send_origins()[sent_index as int] as int].sent_packet();
+            packet matches Some(sent) && sent.endpoints().1 == destination
+        }),
+    {
+        self.history[sent_index].dst
     }
 
     pub(crate) fn step(&mut self, id: HostID, event: Event) -> (result: Result<Outcome, CounterExhausted>)
@@ -280,3 +299,10 @@ impl Driver {
 }
 
 } // verus!
+
+#[cfg(test)]
+impl Driver {
+    pub(super) fn sent_source(&self, sent_index: usize) -> HostID {
+        self.history[sent_index].src
+    }
+}
