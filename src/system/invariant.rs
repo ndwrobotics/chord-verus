@@ -62,6 +62,17 @@ impl SpecState {
         }
     }
 
+    pub(super) proof fn first_successor_is_not_self(self, member: HostID)
+        requires self.no_duplicates(), self.is_member(member),
+        ensures self.host_states.index(member).successors()[0] != member,
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let extended = self.extended_successor_list(member);
+        assert(extended[0] == member);
+        assert(extended[1] == self.host_states.index(member).successors()[0]);
+    }
+
     /// OrderedSuccessorLists (Zave, Section VI-B). Every triple of entries
     /// taken in list order satisfies Zave's between relation.
     pub(crate) closed spec fn ordered_successor_lists(self) -> bool {

@@ -1,7 +1,7 @@
 #[cfg(verus_keep_ghost)]
 use crate::{hosts::R, ring::between};
 use crate::{
-    hosts::{HostState, Packet},
+    hosts::{HostAction, HostState, Packet},
     ring::HostID,
 };
 use vstd::prelude::*;
@@ -20,9 +20,30 @@ mod topology;
 verus! {
 
 
-pub(crate) ghost struct SpecState {
-    host_states: Map<HostID, HostState>,
-    network: Set<Packet>
+ghost struct SpecState {
+    pub host_states: Map<HostID, HostState>,
+    pub network: Set<Packet>
+}
+
+ghost enum SystemAction {
+    Stutter,
+    Register { id: HostID },
+    Host {
+        id: HostID,
+        action: HostAction,
+        sent: Option<Packet>,
+        /// The earlier send edge for a handled or discarded packet.
+        received_from: Option<nat>,
+    },
+}
+
+impl SystemAction {
+    spec fn sent_packet(self) -> Option<Packet> {
+        match self {
+            Self::Host { sent, .. } => sent,
+            _ => None,
+        }
+    }
 }
 
 impl SpecState {
@@ -125,12 +146,12 @@ impl SpecState {
     }
 
     spec fn updates_host(
-        self, prev: Self, id: HostID, received: Option<Packet>, sent: Option<Packet>,
+        self, prev: Self, id: HostID, action: HostAction, sent: Option<Packet>,
     ) -> bool {
         let new_host = self.host_states.index(id);
         prev.host_states.contains_key(id) && self.host_states.contains_key(id)
             && new_host.id() == id
-            && new_host.step(&prev.host_states.index(id), prev.host_states, received, sent)
+            && new_host.step_with_action(&prev.host_states.index(id), prev.host_states, action, sent)
             && self.host_states == prev.host_states.insert(id, new_host)
             // A failure must preserve live successors for survivors and the principal threshold.
             && ((prev.is_member(id) && !self.is_member(id)) ==> self.invariant())
@@ -139,62 +160,60 @@ impl SpecState {
                 Some(packet) => prev.network.insert(packet),
                 None => prev.network,
             }
-            && match received {
+            && match action.received_packet() {
                 Some(packet) => prev.network.contains(packet),
                 None => true,
             }
     }
 
-    pub(crate) closed spec fn next(self, prev: SpecState) -> bool {
-        (exists |id: HostID| self.registers_host(prev, id))
-        || (exists |id: HostID, received: Option<Packet>, sent: Option<Packet>|
-            self.updates_host(prev, id, received, sent))
-        || self == prev
+    /// The state-only view of the action-labeled transition.
+    spec fn next(self, prev: SpecState) -> bool {
+        exists |label: SystemAction| #[trigger] self.next_with_action(prev, label)
     }
 
-    pub(crate) proof fn stutter(self)
-        ensures self.next(self),
-    {
-    }
-
-    /// Lifts a maintenance step and its packet history into the system transition.
-    pub(crate) proof fn maintenance_step(
-        states: Map<HostID, HostState>, history: Set<Packet>, id: HostID,
-        next: HostState, received: Option<Packet>, sent: Option<Packet>,
-    )
-        requires
-            states.contains_key(id),
-            next.id() == id,
-            next.is_live() == states.index(id).is_live(),
-            next.step(&states.index(id), states, received, sent),
-            match received {
-                Some(packet) => history.contains(packet),
-                None => true,
-            },
-        ensures
-            Self::from_parts(states.insert(id, next), match sent {
-                Some(packet) => history.insert(packet),
-                None => history,
-            }).next(Self::from_parts(states, history)),
-    {
-        let prev = Self::from_parts(states, history);
-        let after = Self::from_parts(states.insert(id, next), match sent {
-            Some(packet) => history.insert(packet),
-            None => history,
-        });
-        assert(after.updates_host(prev, id, received, sent));
+    /// Checks the selected action against the state transition.
+    /// The execution checks the receive's send index separately.
+    spec fn next_with_action(self, prev: Self, action: SystemAction) -> bool {
+        match action {
+            SystemAction::Stutter => self == prev,
+            SystemAction::Register { id } => self.registers_host(prev, id),
+            SystemAction::Host { id, action, sent, .. } => self.updates_host(prev, id, action, sent),
+        }
     }
 
 }
 
-struct SpecExecution {
-    trace: spec_fn(nat) -> SpecState,
+ghost struct SpecExecution {
+    pub _trace: spec_fn(nat) -> SpecState,
+    actions: spec_fn(nat) -> SystemAction,
 }
 
 impl SpecExecution {
+    spec fn trace(self, t: nat) -> SpecState {
+        (self._trace)(t)
+    }
+
+    /// Edge `t` connects state `t` to state `t + 1`.
+    spec fn valid_step_at(self, t: nat) -> bool {
+        let label = (self.actions)(t);
+        self.trace(t + 1).next_with_action(self.trace(t), label)
+            && match label {
+                SystemAction::Host { action, received_from, .. } => {
+                    match (action.received_packet(), received_from) {
+                        (Some(packet), Some(origin)) => {
+                            origin < t && (self.actions)(origin).sent_packet() == Some(packet)
+                        },
+                        (None, None) => true,
+                        _ => false,
+                    }
+                },
+                _ => true,
+            }
+    }
+
     spec fn is_valid(self) -> bool {
-        (self.trace)(0).init()
-            && forall |t: nat| #[trigger] (self.trace)(t + 1).next((self.trace)(t))
+        self.trace(0).init()
+            && forall |t: nat| #[trigger] self.valid_step_at(t)
     }
 }
 

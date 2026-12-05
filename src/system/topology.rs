@@ -1,42 +1,137 @@
 use super::SpecState;
+use crate::hosts::R;
 use crate::ring::{between, clockwise_order, clockwise_rank, unskipped_arc_advances, HostID};
 use vstd::prelude::*;
 
 verus! {
 
 impl SpecState {
-    proof fn first_live_successor_exists(self, member: HostID, live_index: int)
+    pub(super) open spec fn reciprocal_best_successors(self) -> bool {
+        forall |member: HostID| self.is_member(member) ==>
+            (#[trigger] self.best_succ(member) matches Some(successor)
+                && self.host_states.index(successor).predecessor() == member)
+    }
+
+    pub(super) proof fn descendant_after_first(self, member: HostID, successor: HostID, remaining: nat)
+        requires self.best_succ(member) == Some(successor),
+        ensures self.best_descendant(member, remaining + 1) == self.best_descendant(successor, remaining),
+    {
+        reveal(SpecState::best_descendant);
+    }
+
+    proof fn return_witness_puts_member_on_ring(self, member: HostID, period: nat)
+        requires self.is_member(member), period > 0, self.best_descendant(member, period) == Some(member),
+        ensures self.is_ring_member(member),
+    {
+        reveal(SpecState::is_ring_member);
+    }
+
+    pub(super) proof fn ring_predecessor(self, member: HostID) -> (incoming: (HostID, nat))
+        requires self.one_live_successor(), self.is_ring_member(member),
+        ensures
+            self.is_member(incoming.0), self.best_succ(incoming.0) == Some(member),
+            self.best_descendant(member, incoming.1) == Some(incoming.0),
+    {
+        reveal(SpecState::is_ring_member);
+        reveal_with_fuel(SpecState::best_descendant, 2);
+        let period = choose |period: nat| period > 0 && self.best_descendant(member, period) == Some(member);
+        let prior = (period - 1) as nat;
+        let predecessor = self.live_descendant(member, prior);
+        self.descendant_composes(member, prior, 1, predecessor);
+        self.best_successor_is_live(predecessor);
+        assert(self.best_descendant(self.best_succ(predecessor).unwrap(), 0)
+            == self.best_succ(predecessor));
+        assert(self.best_descendant(predecessor, 1) == self.best_succ(predecessor));
+        (predecessor, prior)
+    }
+
+    // Work backward along a walk into the ring. Reciprocity gives every ring node just one incoming edge.
+    proof fn reciprocal_walk_into_ring(self, member: HostID, ring_member: HostID, steps: nat)
+        requires
+            self.one_live_successor(), self.reciprocal_best_successors(),
+            self.is_member(member), self.is_ring_member(ring_member),
+            self.best_descendant(member, steps) == Some(ring_member),
+        ensures self.is_ring_member(member),
+        decreases steps,
+    {
+        if steps > 0 {
+            self.best_successor_is_live(member);
+            let successor = self.best_succ(member).unwrap();
+            let remaining = (steps - 1) as nat;
+            self.descendant_after_first(member, successor, remaining);
+            self.reciprocal_walk_into_ring(successor, ring_member, remaining);
+            let (predecessor, prior) = self.ring_predecessor(successor);
+            assert(self.host_states.index(successor).predecessor() == predecessor);
+            assert(self.host_states.index(successor).predecessor() == member);
+            assert(predecessor == member);
+            self.descendant_after_first(member, successor, prior);
+            self.return_witness_puts_member_on_ring(member, prior + 1);
+        } else {
+            reveal(SpecState::best_descendant);
+            assert(member == ring_member);
+        }
+    }
+
+    pub(super) proof fn reciprocity_puts_all_members_on_ring(self)
+        requires self.invariant(), self.fixed_successor_lengths(), self.reciprocal_best_successors(),
+        ensures forall |member: HostID| self.is_member(member) ==> #[trigger] self.is_ring_member(member),
+    {
+        let principal = self.principal_outside(Set::empty());
+        self.principal_is_on_ring(principal);
+        assert forall |member: HostID| self.is_member(member) implies #[trigger] self.is_ring_member(member) by {
+            let steps = self.reaches_principal(member, principal);
+            self.reciprocal_walk_into_ring(member, principal, steps);
+        };
+    }
+
+    pub(super) proof fn ordered_edge_skips_no_ring_member(self, member: HostID, successor: HostID, other: HostID)
+        requires
+            self.ordered_ring(), self.is_ring_member(member), self.is_ring_member(other),
+            self.best_succ(member) == Some(successor),
+        ensures !between(member, other, successor),
+    {
+        reveal(SpecState::ordered_ring);
+    }
+
+    pub(super) proof fn first_live_successor_at_or_before(self, member: HostID, live_index: int)
+        -> (index: int)
         requires
             self.is_member(member),
             0 <= live_index < self.host_states.index(member).successors().len(),
             self.is_member(self.host_states.index(member).successors()[live_index]),
         ensures
-            exists |i: int| self.is_best_succ(member, i),
+            self.is_best_succ(member, index),
+            index <= live_index,
         decreases live_index,
     {
         if !self.is_best_succ(member, live_index) {
             let successors = self.host_states.index(member).successors();
             let earlier = choose |i: int| 0 <= i < live_index
                 && self.is_member(#[trigger] successors[i]);
-            self.first_live_successor_exists(member, earlier);
+            self.first_live_successor_at_or_before(member, earlier)
+        } else {
+            live_index
         }
     }
 
-    proof fn best_successor_is_live(self, member: HostID) -> (index: int)
+    pub(super) proof fn best_successor_is_live(self, member: HostID) -> (index: int)
         requires
             self.one_live_successor(),
             self.is_member(member),
         ensures
             self.is_best_succ(member, index),
             self.best_succ(member) == Some(self.host_states.index(member).successors()[index]),
+            self.host_states.index(member).successors().len() == R ==> 0 <= index < R,
     {
         broadcast use vstd::seq::group_seq_axioms;
 
         let successors = self.host_states.index(member).successors();
         let live = choose |id: HostID| successors.contains(id) && self.is_member(id);
         let live_index = choose |i: int| 0 <= i < successors.len() && successors[i] == live;
-        self.first_live_successor_exists(member, live_index);
-        choose |i: int| self.is_best_succ(member, i)
+        let index = self.first_live_successor_at_or_before(member, live_index);
+        let best = choose |i: int| self.is_best_succ(member, i);
+        assert(index == best);
+        index
     }
 
     proof fn best_successor_does_not_skip(self, member: HostID, principal: HostID)
