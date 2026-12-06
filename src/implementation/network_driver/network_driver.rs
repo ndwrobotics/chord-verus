@@ -1,177 +1,157 @@
-//! Refinement theorem for the executable TCP event loops.
+//! A schedule of executable TCP node calls and its refinement theorem.
 
+#[cfg(verus_keep_ghost)]
 #[path = "proofs.rs"]
 mod proofs;
 
-use super::{
-    local_trace::{HostObservation, NodeTrace},
-    BOOTSTRAP_NODES,
-};
+use super::{local_trace::NodeStep, BOOTSTRAP_NODES};
+use crate::{implementation::{network_node::NetworkNode, HostState}, ring::HostID};
+use std::io;
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use self::proofs::ScheduledStep;
+#[cfg(verus_keep_ghost)]
+pub(crate) use self::proofs::NodeCalls;
+#[cfg(verus_keep_ghost)]
 use crate::{
-    hosts,
     implementation::{
         driver_contract::{DriverExecution, DriverSnapshot},
-        network_node::NetworkNode,
         refinement::model_packet,
-        HostState,
     },
-    ring::HostID,
     system::SystemAction,
 };
-use vstd::prelude::*;
 
 verus! {
 
-/// A finite run of the executable nodes. `NetworkNode::bind` and
-/// `NetworkNode::step` establish and extend the local logs. Each entry in
-/// `order` selects the next recorded host event at the named node.
-pub(crate) ghost struct NetworkDriver<'a> {
-    pub nodes: [&'a NetworkNode; BOOTSTRAP_NODES],
-    pub order: Seq<u64>,
+/// The initially bound nodes and the choice of node for each event-loop call.
+pub(crate) ghost struct NetworkDriver {
+    members: [HostID; BOOTSTRAP_NODES],
+    initial: Map<u64, HostState>,
+    scheduler: spec_fn(nat) -> HostID,
 }
 
-impl<'a> NetworkDriver<'a> {
-    /// The verified loops refine the protocol when they start from the same
-    /// bootstrap, the deployment supplies a complete interleaving of their
-    /// recorded events, and each dispatch has its actual earlier TCP send.
-    pub(crate) proof fn refine(self) -> (execution: DriverExecution)
+impl NetworkDriver {
+    /// Start the bound nodes and run the scheduled node's event loop once per
+    /// edge. If TCP dispatches identify their originating sends, the entire
+    /// execution refines Chord and uses the receipts returned by those calls.
+    pub(crate) proof fn refine(self, calls: NodeCalls) -> (execution: DriverExecution)
         requires
-            self.nodes_share_bootstrap(),
-            self.order_covers_node_logs(),
-            self.tcp_dispatches_have_origins(),
+            self.initial_is_bootstrap(),
+            calls.starts_from(self),
+            forall |t: nat| #[trigger] calls.runs_once_at(self, t),
+            calls.tcp_dispatches_have_origins(),
         ensures
-            execution == self.execution(),
-            execution.protocol_view().valid_prefix(self.order.len()),
-            forall |i: int| 0 <= i < BOOTSTRAP_NODES ==>
-                #[trigger] (execution.snapshot)(self.order.len()).hosts.index(self.members()[i].value)
-                    == self.nodes@[i].host_state(),
-            forall |t: nat, edge: nat| t < self.order.len() && #[trigger] self.is_send_origin(t, edge)
+            execution == self.execution(calls.receipts),
+            execution.protocol_view().is_valid(),
+            forall |n: nat| #[trigger] calls.matches_snapshot(self, n),
+            forall |t: nat| #[trigger] self.receipt_at(calls.receipts, t) == (calls.receipts)(t),
+            forall |t: nat, edge: nat| #[trigger] self.is_send_origin(calls.receipts, t, edge)
                 ==> ((execution.action)(t) matches SystemAction::Host { received_from: Some(origin), .. }
                     && origin == edge),
     {
-        self.prove_driver_conditions();
-        let execution = self.execution();
-        execution.refine_prefix(self.order.len());
+        self.prove_call_correspondence(calls);
+        self.prove_driver_conditions(calls.receipts);
+        let execution = self.execution(calls.receipts);
+        execution.refine_execution();
         execution
     }
 
-    /// The executable nodes were initialized from one member table and are
-    /// supplied in its clockwise order.
-    pub(crate) open spec fn nodes_share_bootstrap(self) -> bool {
-        forall |i: int| 0 <= i < BOOTSTRAP_NODES ==> {
-            let node = #[trigger] self.nodes@[i];
-            node.has_verified_trace()
-                && node.trace().members@ == self.members()
-                && node.trace().index == i
-        }
-    }
-
-    /// Each event in the deployment's order selects an available local event,
-    /// and the order consumes every event in the node logs.
-    pub(crate) open spec fn order_covers_node_logs(self) -> bool {
-        (forall |t: nat| t < self.order.len() ==> #[trigger] self.scheduled(t))
-            && (forall |id: u64| #[trigger] self.traces().contains_key(id) ==>
-                self.local_count(self.order.len(), id) == self.traces().index(id).events.len())
-    }
-
-    /// The trusted TCP boundary supplies the send occurrence for each
-    /// dispatched frame. That occurrence must precede dispatch in the order.
-    pub(crate) open spec fn tcp_dispatches_have_origins(self) -> bool {
-        forall |t: nat| t < self.order.len() && (#[trigger] self.observation(t)).received_from.is_some()
-            ==> exists |edge: nat| #[trigger] self.is_send_origin(t, edge)
-    }
-
-    pub(crate) open spec fn execution(self) -> DriverExecution {
-        DriverExecution {
-            snapshot: |t: nat| DriverSnapshot {
-                hosts: self.hosts_at(t),
-                sent_packets: self.sent_before(t),
-            },
-            action: |t: nat| self.action_at(t),
-        }
-    }
-
-    pub(crate) open spec fn is_send_origin(self, t: nat, edge: nat) -> bool {
-        let received = self.observation(t);
-        let sent = self.observation(edge);
-        edge < t && (received.received_from matches Some(origin)
-            && origin.host == self.order[edge as int]
-            && origin.event == self.local_count(edge, origin.host)
-            && sent.sent.is_some()
-            && (received.action matches Some(action)
-                && action.received_packet() == model_packet(sent.sent)))
-    }
-
-    pub(crate) open spec fn members(self) -> Seq<HostID> {
-        self.nodes@[0].trace().members@
-    }
-
-    pub(crate) open spec fn traces(self) -> Map<u64, NodeTrace> {
-        let members = self.members();
-        map![
-            members[0].value => self.nodes@[0].trace(),
-            members[1].value => self.nodes@[1].trace(),
-            members[2].value => self.nodes@[2].trace(),
-            members[3].value => self.nodes@[3].trace(),
-        ]
-    }
-
-    pub(crate) closed spec fn local_count(self, t: nat, id: u64) -> nat
-        decreases t,
+    /// Project the nodes initialized by `NetworkNode::bind` into the initial ring.
+    pub(crate) proof fn bootstrap(
+        nodes: [&NetworkNode; BOOTSTRAP_NODES], scheduler: spec_fn(nat) -> HostID,
+    ) -> (driver: Self)
+        requires forall |i: int| 0 <= i < BOOTSTRAP_NODES ==> {
+            let node = #[trigger] nodes@[i];
+            node.has_verified_state() && node.step_count() == 0
+                && node.bootstrap_members() == nodes@[0].bootstrap_members()
+                && node.bootstrap_index() == i
+        },
+        ensures
+            driver.initial_is_bootstrap(),
+            driver.schedule() == scheduler,
+            forall |receipts: spec_fn(nat) -> Option<NodeStep>, i: int| 0 <= i < BOOTSTRAP_NODES
+                ==> #[trigger] driver.matches_node(receipts, 0, nodes@[i]),
     {
-        if t == 0 {
-            0
+        Self::prove_bootstrap(nodes, scheduler)
+    }
+
+    /// Call the selected node's executable event loop once. A receipt is kept
+    /// even when an I/O error follows the host transition.
+    pub(crate) fn run_once(
+        node: &mut NetworkNode,
+        Ghost(driver): Ghost<Self>,
+        Ghost(receipts): Ghost<spec_fn(nat) -> Option<NodeStep>>,
+        Ghost(t): Ghost<nat>,
+    ) -> (result: (io::Result<()>, Ghost<Option<NodeStep>>))
+        requires
+            driver.matches_node(receipts, t, old(node)),
+            (driver.schedule())(t) == old(node).host_state().model().id(),
+        ensures
+            final(node).records_step(old(node), result.1@),
+            result.0.is_ok() ==> result.1@.is_some(),
+            driver.records_call(receipts, t, old(node), final(node), result.1@),
+    {
+        let ghost before = *node;
+        proof { driver.matched_node_is_verified(receipts, t, &before); }
+        let (status, Ghost(receipt)) = node.step();
+        proof { driver.record_call(receipts, t, &before, node, receipt); }
+        (status, Ghost(receipt))
+    }
+
+    pub(crate) closed spec fn schedule(self) -> spec_fn(nat) -> HostID {
+        self.scheduler
+    }
+
+    /// State zero is bootstrap. To reach state `n`, run the node selected for
+    /// edge `n - 1` from the preceding snapshot.
+    closed spec fn step_at(self, receipts: spec_fn(nat) -> Option<NodeStep>, n: nat) -> ScheduledStep
+        decreases n,
+    {
+        if n == 0 {
+            ScheduledStep::bootstrap(self.initial)
         } else {
-            let prior = (t - 1) as nat;
-            self.local_count(prior, id) + if self.order[prior as int] == id { 1nat } else { 0nat }
+            let t = (n - 1) as nat;
+            let previous = self.step_at(receipts, t);
+            previous.advance((self.scheduler)(t), receipts(t))
         }
     }
 
-    pub(crate) open spec fn scheduled(self, t: nat) -> bool {
-        let id = self.order[t as int];
-        self.traces().contains_key(id)
-            && self.local_count(t, id) < self.traces().index(id).events.len()
+    pub(crate) closed spec fn snapshot_at(
+        self, receipts: spec_fn(nat) -> Option<NodeStep>, n: nat,
+    ) -> DriverSnapshot {
+        self.step_at(receipts, n).snapshot
     }
 
-    pub(crate) open spec fn observation(self, t: nat) -> HostObservation {
-        let id = self.order[t as int];
-        self.traces().index(id).events[self.local_count(t, id) as int]
+    pub(crate) closed spec fn receipt_at(
+        self, receipts: spec_fn(nat) -> Option<NodeStep>, t: nat,
+    ) -> Option<NodeStep> {
+        self.step_at(receipts, t + 1).receipt
     }
 
-    pub(crate) open spec fn hosts_at(self, t: nat) -> Map<u64, HostState> {
-        Map::new(self.traces().dom(),
-            |id: u64| self.traces().index(id).states[self.local_count(t, id) as int])
+    pub(crate) open spec fn execution(self, receipts: spec_fn(nat) -> Option<NodeStep>) -> DriverExecution {
+        DriverExecution {
+            snapshot: |n: nat| self.snapshot_at(receipts, n),
+            action: |t: nat| self.action_at(receipts, t),
+        }
     }
 
-    pub(crate) open spec fn action_at(self, t: nat) -> SystemAction {
-        let event = self.observation(t);
-        match event.action {
-            Some(action) => SystemAction::Host {
-                id: self.traces().index(self.order[t as int]).id(),
-                action,
-                sent: model_packet(event.sent),
-                received_from: if event.received_from.is_some() {
-                    Some(choose |edge: nat| #[trigger] self.is_send_origin(t, edge))
-                } else {
-                    None
+    pub(crate) open spec fn action_at(self, receipts: spec_fn(nat) -> Option<NodeStep>, t: nat) -> SystemAction {
+        match self.receipt_at(receipts, t) {
+            Some(step) => match step.observation.action {
+                Some(action) => SystemAction::Host {
+                    id: (self.schedule())(t),
+                    action,
+                    sent: model_packet(step.observation.sent),
+                    received_from: if step.observation.received_from.is_some() {
+                        Some(choose |edge: nat| #[trigger] self.is_send_origin(receipts, t, edge))
+                    } else {
+                        None
+                    },
                 },
+                None => SystemAction::Stutter,
             },
             None => SystemAction::Stutter,
-        }
-    }
-
-    pub(crate) closed spec fn sent_before(self, t: nat) -> Set<hosts::Packet>
-        decreases t,
-    {
-        if t == 0 {
-            Set::empty()
-        } else {
-            let edge = (t - 1) as nat;
-            let before = self.sent_before(edge);
-            match self.action_at(edge).sent_packet() {
-                Some(packet) => before.insert(packet),
-                None => before,
-            }
         }
     }
 }

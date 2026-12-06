@@ -57,13 +57,16 @@ A Verus model of Chord ring maintenance, written in Rust.
   prefixes from bootstrap. [Driver contract](src/implementation/driver_contract.rs) ·
   [In-memory driver](src/implementation/local_driver.rs) ·
   [LocalDriver proofs](src/implementation/local_driver/proofs.rs)
-- Verus checks that the executable TCP event loop records the host transitions
-  and retains send-occurrence identities through its queues.
-  [`NetworkDriver::refine`](src/implementation/network_driver/network_driver.rs)
-  takes the executable nodes and proves a valid `DriverExecution` prefix from
-  their logs, given a common bootstrap, the deployment's interleaving, and the
-  correspondence supplied by the trusted socket boundary. Loopback tests
-  exercise the transport and scheduler.
+- Verus checks that each successful TCP loop iteration returns one ghost
+  step record, either a host action or a stutter, and retains send-occurrence
+  witnesses through its queues.
+  [`NetworkDriver::run_once`](src/implementation/network_driver/network_driver.rs)
+  calls the selected node's executable event loop. The ghost driver stores the
+  initial states and a scheduler from natural numbers to node IDs. It computes
+  each snapshot recursively from the prior snapshot and that call's receipt.
+  The refinement theorem covers the whole scheduled execution and proves that
+  it uses each actual receipt, given bootstrap and TCP send correspondence.
+  Loopback tests exercise the transport and local event loop.
   [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 
 See [TODO.md](TODO.md) for tracked model gaps.
@@ -83,7 +86,8 @@ Across machines, use each machine's reachable IP address and keep the same
 member table on all four. The binary constructs a node with
 `NetworkNode::bind(local_id, members)` and calls `node.run()`, which waits
 10 ms between iterations. Embedders can call `node.step()` on their own
-schedule or use the `initialize` and `event_loop` driver functions.
+schedule and receive its I/O result and ghost step record. The `initialize`
+and `event_loop` driver functions provide the I/O-only interface.
 The node runs a fixed-membership ring on a trusted network with eventual
 packet delivery. [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 

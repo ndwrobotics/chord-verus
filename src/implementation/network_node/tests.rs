@@ -47,7 +47,7 @@ fn exchanges_stabilization_and_rectification_over_tcp() {
             "every node should complete TCP maintenance"
         );
         for node in &mut nodes {
-            node.step().unwrap();
+            node.step().0.unwrap();
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -78,7 +78,7 @@ fn reads_a_packet_across_iterations() {
     stream.write_all(&frame[..10]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        node.poll_incoming().unwrap();
+        node.poll_incoming().0.unwrap();
         assert!(node.outgoing.is_empty());
         if node
             .socket
@@ -100,12 +100,58 @@ fn reads_a_packet_across_iterations() {
             Instant::now() < deadline,
             "the rest of the frame should arrive"
         );
-        node.poll_incoming().unwrap();
+        node.poll_incoming().0.unwrap();
         thread::sleep(Duration::from_millis(2));
     }
     assert!(matches!(
-        node.outgoing[0].packet.msg,
+        node.outgoing[0].frame.packet.msg,
         Message::StabilizeFromSuccessorReply { request_id: 7, .. }
+    ));
+}
+
+#[test]
+fn a_reply_and_the_next_stabilization_take_separate_steps() {
+    let (addresses, [local, _peer, _third, _fourth]) = reservations();
+    drop(local);
+    let mut node = NetworkNode::bind(30, addresses).unwrap();
+    node.step().0.unwrap();
+    assert_eq!(node.host.next_request_id, 1);
+    assert!(node.host.pending_request.is_some());
+
+    // Make stabilization due while the node is still waiting on its reply.
+    node.socket
+        .defer_stabilization(Instant::now() - Duration::from_secs(1));
+    let mut stream = TcpStream::connect(addresses[0].1).unwrap();
+    let reply = Packet {
+        src: HostID::new(0),
+        dst: HostID::new(30),
+        msg: Message::StabilizeFromSuccessorReply {
+            request_id: 0,
+            succ_list: [10, 20, 30].map(HostID::new),
+            prdc: HostID::new(30),
+        },
+    };
+    stream.write_all(&wire::encode(reply)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while node.host.next_request_id == 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the stabilization reply should arrive"
+        );
+        node.step().0.unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        node.host.next_request_id, 2,
+        "handling the reply emits a rectify trigger"
+    );
+    assert!(node.host.pending_request.is_none());
+
+    node.step().0.unwrap();
+    assert_eq!(node.host.next_request_id, 3);
+    assert!(matches!(
+        node.host.pending_request,
+        Some((_, Message::StabilizeFromSuccessorReq { request_id: 2 }))
     ));
 }
 

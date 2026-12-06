@@ -2,10 +2,9 @@
 
 pub(super) mod host_steps;
 pub(crate) mod local_trace;
-#[cfg(verus_keep_ghost)]
 mod network_driver;
 #[cfg(verus_keep_ghost)]
-pub(crate) use network_driver::NetworkDriver;
+pub(crate) use network_driver::{NetworkDriver, NodeCalls};
 
 use super::network_node::NetworkNode;
 use crate::hosts::R;
@@ -22,17 +21,21 @@ pub fn initialize(
     local_id: u64,
     members: [(u64, SocketAddr); BOOTSTRAP_NODES],
 ) -> (result: io::Result<NetworkNode>)
-    ensures result matches Ok(node) ==> node.has_verified_trace(),
+    ensures result matches Ok(node) ==>
+        node.has_verified_state() && node.step_count() == 0 && node.bootstrap_uses(local_id, members),
 {
     NetworkNode::bind(local_id, members)
 }
 
 /// Runs one iteration of the TCP node's event loop.
-pub fn event_loop(node: &mut NetworkNode) -> io::Result<()>
-    requires old(node).has_verified_trace(),
-    ensures final(node).has_verified_trace(), final(node).extends_trace(old(node)),
+pub fn event_loop(node: &mut NetworkNode) -> (result: io::Result<()>)
+    requires old(node).has_verified_state(),
+    ensures
+        final(node).has_verified_state(),
+        final(node).step_count() <= old(node).step_count() + 1,
+        result.is_ok() ==> final(node).step_count() == old(node).step_count() + 1,
 {
-    node.step()
+    node.step().0
 }
 
 }

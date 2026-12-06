@@ -8,15 +8,18 @@ mod tests;
 
 use self::socket::SocketNode;
 #[cfg(verus_keep_ghost)]
-use super::network_driver::local_trace::HostObservation;
+use super::network_driver::{
+    host_steps::{bootstrap_host, outgoing, records_host_step},
+    local_trace::{HostObservation, NodeTrace},
+};
 use super::{
     network_driver::{
-        local_trace::{NodeTrace, SendOccurrence},
+        local_trace::{NodeStep, SendOccurrence, SendWitness},
         BOOTSTRAP_NODES,
     },
     HostState, Message, Packet,
 };
-use crate::hosts::HostAction;
+use crate::{hosts::HostAction, ring::HostID};
 use std::{collections::VecDeque, io, net::SocketAddr};
 use vstd::prelude::*;
 
@@ -29,45 +32,158 @@ struct TaggedPacket {
     occurrence: Ghost<SendOccurrence>,
 }
 
+/// The outgoing queue retains the witness issued by the emitting host step.
+#[derive(Clone, Copy)]
+struct QueuedSend {
+    frame: TaggedPacket,
+    witness: Ghost<SendWitness>,
+}
+
+type HandlerAttempt = (io::Result<bool>, Ghost<Option<NodeStep>>);
+
 /// One node's host state, TCP listener, and maintenance queues.
 pub struct NetworkNode {
     host: HostState,
     socket: SocketNode,
-    outgoing: VecDeque<TaggedPacket>,
+    outgoing: VecDeque<QueuedSend>,
     rectify_triggers: VecDeque<TaggedPacket>,
+    maintenance_first: bool,
     stabilize_first: bool,
-    trace: Ghost<NodeTrace>,
+    members: Ghost<[HostID; BOOTSTRAP_NODES]>,
+    member_index: Ghost<nat>,
+    next_step: Ghost<nat>,
 }
 
 impl NetworkNode {
-    pub(crate) closed spec fn trace(&self) -> NodeTrace {
-        self.trace@
-    }
-
     pub(crate) closed spec fn host_state(&self) -> HostState {
         self.host
     }
 
-    closed spec fn queued_send_is_recorded(&self, packet: TaggedPacket) -> bool {
-        self.trace().records_send(packet.packet, packet.occurrence@)
+    pub closed spec fn step_count(&self) -> nat {
+        self.next_step@
     }
 
-    /// The log ends at the executable host, and queued sends have a log entry.
-    pub closed spec fn has_verified_trace(&self) -> bool {
-        self.trace().valid()
-            && self.trace().last() == self.host
-            && forall |i: int| 0 <= i < self.outgoing@.len() ==>
-                self.queued_send_is_recorded(#[trigger] self.outgoing@[i])
+    pub(crate) closed spec fn bootstrap_members(&self) -> [HostID; BOOTSTRAP_NODES] {
+        self.members@
     }
 
-    pub closed spec fn extends_trace(&self, previous: &Self) -> bool {
-        self.trace().extends(previous.trace())
+    pub(crate) closed spec fn bootstrap_index(&self) -> nat {
+        self.member_index@
     }
 
-    pub(crate) proof fn verified_trace_is_valid(&self)
-        requires self.has_verified_trace(),
-        ensures self.trace().valid(), self.trace().last() == self.host_state(),
+    pub(crate) proof fn initial_host_facts(&self)
+        requires self.has_verified_state(), self.step_count() == 0,
+        ensures
+            self.bootstrap_index() < BOOTSTRAP_NODES,
+            self.bootstrap_members()@[0].value < self.bootstrap_members()@[1].value
+                < self.bootstrap_members()@[2].value < self.bootstrap_members()@[3].value,
+            bootstrap_host(self.host_state().model(), self.bootstrap_members()@, self.bootstrap_index()),
     {
+    }
+
+    /// Each queued packet carries the witness for its earlier emission.
+    closed spec fn well_formed(&self) -> bool {
+        let members = (self.members@)@;
+        &&& self.member_index@ < BOOTSTRAP_NODES
+        &&& members[0].value < members[1].value < members[2].value < members[3].value
+        &&& self.host.model().id() == members[self.member_index@ as int]
+        &&& forall |i: int| 0 <= i < self.outgoing@.len() ==> {
+            let send = #[trigger] self.outgoing@[i];
+            send.witness@.identifies(send.frame.packet, send.frame.occurrence@)
+                && send.frame.occurrence@.host == self.host.model().id().value
+                && send.frame.occurrence@.event < self.step_count()
+        }
+    }
+
+    pub closed spec fn has_verified_state(&self) -> bool {
+        self.well_formed() && (self.step_count() == 0 ==>
+            bootstrap_host(self.host.model(), (self.members@)@, self.member_index@))
+    }
+
+    pub closed spec fn bootstrap_uses(
+        &self, local_id: u64, members: [(u64, SocketAddr); BOOTSTRAP_NODES],
+    ) -> bool {
+        self.host.model().id().value == local_id
+            && (self.members@)@.map_values(|id: HostID| id.value).to_set()
+                == members@.map_values(|member: (u64, SocketAddr)| member.0).to_set()
+    }
+
+    /// A receipt corresponds to exactly one call's committed host transition.
+    pub closed spec fn records_step(&self, previous: &Self, record: Option<NodeStep>) -> bool {
+        &&& self.has_verified_state()
+        &&& self.members@ == previous.members@
+        &&& self.member_index@ == previous.member_index@
+        &&& match record {
+            Some(step) =>
+                step.valid()
+                    && step.before == previous.host && step.after == self.host
+                    && step.position.host == previous.host.model().id().value
+                    && step.position.event == previous.step_count()
+                    && self.step_count() == previous.step_count() + 1,
+            None => self.host == previous.host && self.step_count() == previous.step_count(),
+        }
+    }
+
+    pub(crate) proof fn step_facts(&self, previous: &Self, record: Option<NodeStep>)
+        requires self.records_step(previous, record),
+        ensures
+            self.has_verified_state(),
+            self.bootstrap_members() == previous.bootstrap_members(),
+            self.bootstrap_index() == previous.bootstrap_index(),
+            match record {
+                Some(step) =>
+                    step.valid()
+                        && step.before == previous.host_state() && step.after == self.host_state()
+                        && step.position.host == previous.host_state().model().id().value
+                        && step.position.event == previous.step_count()
+                        && self.step_count() == previous.step_count() + 1,
+                None => self.host_state() == previous.host_state() && self.step_count() == previous.step_count(),
+            },
+    {
+    }
+
+    spec fn records_handler_attempt(&self, previous: &Self, result: HandlerAttempt) -> bool {
+        self.records_step(previous, result.1@) && match result.0 {
+            Ok(handled) => handled == result.1@.is_some(),
+            Err(_) => true,
+        }
+    }
+
+    pub(crate) closed spec fn matches_trace(&self, trace: NodeTrace) -> bool {
+        self.has_verified_state() && trace.valid()
+            && trace.members == self.members@ && trace.index == self.member_index@
+            && trace.steps.len() == self.step_count() && trace.last() == self.host_state()
+    }
+
+    pub(crate) proof fn matched_trace_is_valid(&self, trace: NodeTrace)
+        requires self.matches_trace(trace),
+        ensures trace.valid(), trace.last() == self.host_state(),
+    {
+    }
+
+    /// Start collecting a proof-side history from a bound node.
+    pub(crate) proof fn bootstrap_trace(&self) -> (history: NodeTrace)
+        requires self.has_verified_state(), self.step_count() == 0,
+        ensures self.matches_trace(history),
+    {
+        NodeTrace {
+            members: self.members@,
+            index: self.member_index@,
+            initial: self.host,
+            steps: Seq::empty(),
+        }
+    }
+
+    /// Record consecutive calls using the evidence returned by the executable loop.
+    pub(crate) proof fn collect_step(&self, previous: &Self, history: NodeTrace, record: Option<NodeStep>)
+        -> (next: NodeTrace)
+        requires previous.matches_trace(history), self.records_step(previous, record),
+        ensures next == history.with_step(record), self.matches_trace(next),
+    {
+        if let Some(step) = record {
+            history.append_step(step);
+        }
+        history.with_step(record)
     }
 
     /// Binds this node's address and builds its part of the bootstrap ring.
@@ -76,187 +192,240 @@ impl NetworkNode {
         local_id: u64,
         members: [(u64, SocketAddr); BOOTSTRAP_NODES],
     ) -> (result: io::Result<Self>)
-        ensures result matches Ok(node) ==> node.has_verified_trace(),
+        ensures result matches Ok(node) ==>
+            node.has_verified_state() && node.step_count() == 0 && node.bootstrap_uses(local_id, members),
     {
         let (socket, ids, index) = match SocketNode::bind(local_id, members) {
             Ok(config) => config,
             Err(error) => return Err(error),
         };
         let host = HostState::new_network_host(ids, index);
-        let ghost trace = NodeTrace {
-            members: ids, index: index as nat, states: seq![host], events: Seq::empty(),
-        };
         Ok(Self {
             host,
             socket,
             outgoing: VecDeque::new(),
             rectify_triggers: VecDeque::new(),
+            maintenance_first: false,
             stabilize_first: true,
-            trace: Ghost(trace),
+            members: Ghost(ids),
+            member_index: Ghost(index as nat),
+            next_step: Ghost(0nat),
         })
     }
 
-    /// Polls TCP, services maintenance, and attempts one queued send.
-    pub fn step(&mut self) -> io::Result<()>
-        requires old(self).has_verified_trace(),
+    /// Takes one host step and attempts one queued TCP send. An I/O error can
+    /// follow a committed transition, so the receipt is returned alongside the I/O result.
+    pub fn step(&mut self) -> (result: (io::Result<()>, Ghost<Option<NodeStep>>))
+        requires old(self).has_verified_state(),
         ensures
-            final(self).has_verified_trace(),
-            final(self).extends_trace(old(self)),
+            final(self).has_verified_state(),
+            final(self).step_count() <= old(self).step_count() + 1,
+            final(self).records_step(old(self), result.1@),
+            result.0.is_ok() ==>
+                result.1@.is_some() && final(self).step_count() == old(self).step_count() + 1,
     {
-        let ghost previous = self.trace();
-        if let Err(error) = self.poll_incoming() {
-            return Err(error);
+        // Alternate which source gets first choice. Check the other source
+        // only when the first did not call a host handler.
+        let (event, Ghost(observed)) = if self.maintenance_first {
+            let first = self.maintain();
+            if matches!(first.0, Ok(false)) { self.poll_incoming() } else { first }
+        } else {
+            let first = self.poll_incoming();
+            if matches!(first.0, Ok(false)) { self.maintain() } else { first }
+        };
+        self.maintenance_first = !self.maintenance_first;
+        let (result, Ghost(record)) = match event {
+            Err(error) => return (Err(error), Ghost(observed)),
+            Ok(false) => {
+                let ghost before = self.host;
+                self.record(Ghost(before), Ok(None), Ghost(None), Ghost(None))
+            },
+            Ok(true) => (Ok(true), Ghost(observed)),
+        };
+        match result {
+            Ok(_) => (self.flush_one(), Ghost(record)),
+            Err(error) => (Err(error), Ghost(record)),
         }
-        let ghost after_poll = self.trace();
-        let maintenance = self.maintain();
-        proof { self.trace().extends_transitive(after_poll, previous); }
-        if let Err(error) = maintenance {
-            return Err(error);
-        }
-        self.flush_one()
     }
 
-    /// Runs the node until an event-loop error occurs.
+    /// Runs the node until an event-loop error occurs. A run starting at
+    /// bootstrap preserves a complete local history in the proof.
     #[verifier::exec_allows_no_decreases_clause]
     pub fn run(&mut self) -> io::Result<()>
-        requires old(self).has_verified_trace(),
-        ensures final(self).has_verified_trace(),
+        requires old(self).has_verified_state(),
+        ensures final(self).has_verified_state(),
     {
+        let ghost mut history = None::<NodeTrace>;
+        proof {
+            if self.step_count() == 0 {
+                history = Some(self.bootstrap_trace());
+            }
+        }
         loop
-            invariant self.has_verified_trace(),
+            invariant
+                self.has_verified_state(),
+                history matches Some(log) ==> self.matches_trace(log),
         {
-            if let Err(error) = self.step() {
+            let ghost previous = *self;
+            let (result, Ghost(record)) = self.step();
+            proof {
+                if let Some(log) = history {
+                    history = Some(self.collect_step(&previous, log, record));
+                }
+            }
+            if let Err(error) = result {
                 return Err(error);
             }
             socket::sleep();
         }
     }
 
-    fn poll_incoming(&mut self) -> io::Result<()>
-        requires old(self).has_verified_trace(),
-        ensures final(self).has_verified_trace(), final(self).trace().extends(old(self).trace()),
+    /// Returns true if this poll dispatched a packet to a host handler.
+    fn poll_incoming(&mut self) -> (result: HandlerAttempt)
+        requires old(self).has_verified_state(),
+        ensures final(self).records_handler_attempt(old(self), result),
     {
         match self.socket.poll() {
             Ok(Some(packet)) => self.accept_packet(packet),
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
+            Ok(None) => (Ok(false), Ghost(None)),
+            Err(error) => (Err(error), Ghost(None)),
         }
     }
 
-    fn accept_packet(&mut self, received: TaggedPacket) -> io::Result<()>
-        requires old(self).has_verified_trace(),
-        ensures final(self).has_verified_trace(), final(self).trace().extends(old(self).trace()),
+    fn accept_packet(&mut self, received: TaggedPacket) -> (result: HandlerAttempt)
+        requires old(self).has_verified_state(),
+        ensures final(self).records_handler_attempt(old(self), result),
     {
         let packet = received.packet;
         if packet.dst.value != self.host.id.value
             || packet.src.value == self.host.id.value
             || !self.socket.knows(packet.src)
         {
-            return Ok(());
+            return (Ok(false), Ghost(None));
         }
         if matches!(packet.msg, Message::RectifyTrigger { .. }) {
             self.rectify_triggers.push_back(received);
-            Ok(())
+            (Ok(false), Ghost(None))
         } else {
             self.deliver(received)
         }
     }
 
-    fn maintain(&mut self) -> io::Result<()>
-        requires old(self).has_verified_trace(),
-        ensures final(self).has_verified_trace(), final(self).trace().extends(old(self).trace()),
+    /// Returns true if a stabilization or deferred rectification handler ran.
+    fn maintain(&mut self) -> (result: HandlerAttempt)
+        requires old(self).has_verified_state(),
+        ensures final(self).records_handler_attempt(old(self), result),
     {
         if self.host.pending_request.is_some() {
-            return Ok(());
+            return (Ok(false), Ghost(None));
         }
         // Give both choices a turn when a trigger and a stabilization are ready.
         let due = self.socket.stabilization_due();
-        if due.is_some() && (self.stabilize_first || self.rectify_triggers.len() == 0)
-        {
+        if due.is_some() && (self.stabilize_first || self.rectify_triggers.len() == 0) {
+            let ghost before = self.host;
             let (result, Ghost(action)) = self.host.apply_network_stabilization();
             let had_send = matches!(result, Ok(Some(_)));
-            let result = self.record(result, Ghost(action), Ghost(None));
-            if result.is_ok() && had_send {
+            let recorded = self.record(Ghost(before), result, Ghost(action), Ghost(None));
+            if recorded.0.is_ok() && had_send {
                 self.socket.defer_stabilization(due.unwrap());
                 self.stabilize_first = false;
             }
-            result
+            recorded
         } else if let Some(trigger) = self.rectify_triggers.pop_front() {
-            let result = self.deliver(trigger);
-            if result.is_ok() {
+            let recorded = self.deliver(trigger);
+            if recorded.0.is_ok() {
                 self.stabilize_first = true;
             }
-            result
+            recorded
         } else {
-            Ok(())
+            (Ok(false), Ghost(None))
         }
     }
 
-    fn deliver(&mut self, received: TaggedPacket) -> io::Result<()>
-        requires old(self).has_verified_trace(),
-        ensures final(self).has_verified_trace(), final(self).trace().extends(old(self).trace()),
+    fn deliver(&mut self, received: TaggedPacket) -> (result: HandlerAttempt)
+        requires old(self).has_verified_state(),
+        ensures final(self).records_handler_attempt(old(self), result), result.1@.is_some(),
     {
+        let ghost before = self.host;
         let (sent, Ghost(action)) = self.host.apply_network_packet(received.packet);
         let ghost origin = if action.is_some() { Some(received.occurrence@) } else { None };
-        self.record(sent, Ghost(action), Ghost(origin))
+        self.record(Ghost(before), sent, Ghost(action), Ghost(origin))
     }
 
     fn record(
         &mut self,
+        Ghost(before): Ghost<HostState>,
         result: Result<Option<Packet>, super::CounterExhausted>,
         Ghost(action): Ghost<Option<HostAction>>,
         Ghost(origin): Ghost<Option<SendOccurrence>>,
-    ) -> io::Result<()>
+    ) -> (recorded: HandlerAttempt)
         requires
-            old(self).trace().valid(),
-            forall |i: int| 0 <= i < old(self).outgoing@.len() ==>
-                old(self).queued_send_is_recorded(#[trigger] old(self).outgoing@[i]),
-            super::network_driver::host_steps::records_host_step(
-                old(self).trace().last().model(), old(self).host.model(),
-                super::network_driver::host_steps::outgoing(result), action,
-            ),
+            old(self).well_formed(),
+            before.model().id() == old(self).host.model().id(),
+            records_host_step(before.model(), old(self).host.model(), outgoing(result), action),
             match action {
                 Some(action) => action.received_packet().is_some() == origin.is_some(),
                 None => origin.is_none(),
             },
-        ensures final(self).has_verified_trace(), final(self).trace().extends(old(self).trace()),
+        ensures
+            final(self).has_verified_state(),
+            final(self).host == old(self).host,
+            final(self).members@ == old(self).members@,
+            final(self).member_index@ == old(self).member_index@,
+            final(self).step_count() == old(self).step_count() + 1,
+            recorded.1@ matches Some(step) && step.valid() && step.before == before
+                && step.after == final(self).host && step.position.event == old(self).step_count()
+                && step.observation == (HostObservation { action, sent: outgoing(result), received_from: origin }),
+            recorded.0.is_ok() == result.is_ok(),
+            recorded.0.is_ok() ==> recorded.0 == Ok(true),
     {
-        let ghost previous = self.trace();
-        let ghost sent = super::network_driver::host_steps::outgoing(result);
-        let ghost observation = HostObservation { action, sent, received_from: origin };
+        let ghost position = SendOccurrence {
+            host: self.host.model().id().value, event: self.step_count(),
+        };
+        let ghost step = NodeStep {
+            position,
+            before,
+            after: self.host,
+            observation: HostObservation { action, sent: outgoing(result), received_from: origin },
+        };
         let ghost queued = self.outgoing@;
-        proof { previous.append_event(observation, self.host); }
-        self.trace = Ghost(previous.append(observation, self.host));
+        self.next_step = Ghost(position.event + 1);
 
         let result = match result {
             Ok(Some(packet)) => {
-                let ghost occurrence = SendOccurrence {
-                    host: previous.id().value, event: previous.events.len(),
-                };
-                self.outgoing.push_back(TaggedPacket { packet, occurrence: Ghost(occurrence) });
-                Ok(())
+                let ghost witness;
+                proof { witness = step.send_witness(packet); }
+                self.outgoing.push_back(QueuedSend {
+                    frame: TaggedPacket { packet, occurrence: Ghost(position) },
+                    witness: Ghost(witness),
+                });
+                Ok(true)
             },
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(true),
             Err(_) => Err(socket::counter_exhausted()),
         };
         proof {
-            assert forall |i: int| 0 <= i < self.outgoing@.len()
-                implies self.queued_send_is_recorded(#[trigger] self.outgoing@[i]) by {
+            assert forall |i: int| 0 <= i < self.outgoing@.len() implies ({
+                let send = #[trigger] self.outgoing@[i];
+                send.witness@.identifies(send.frame.packet, send.frame.occurrence@)
+                    && send.frame.occurrence@.host == self.host.model().id().value
+                    && send.frame.occurrence@.event < self.step_count()
+            }) by {
                 if i < queued.len() {
                     assert(self.outgoing@[i] == queued[i]);
                 }
             };
         }
-        result
+        (result, Ghost(Some(step)))
     }
 
     fn flush_one(&mut self) -> io::Result<()>
-        requires old(self).has_verified_trace(),
-        ensures final(self).has_verified_trace(), final(self).trace() == old(self).trace(),
+        requires old(self).has_verified_state(),
+        ensures final(self).records_step(old(self), None),
     {
         let ghost queued = self.outgoing@;
         let Some(packet) = self.outgoing.pop_front() else { return Ok(()); };
-        let result = match self.socket.try_send(packet, Ghost(self.trace())) {
+        let result = match self.socket.try_send(packet) {
             Ok(false) => {
                 self.outgoing.push_back(packet);
                 Ok(())
@@ -265,8 +434,12 @@ impl NetworkNode {
             Err(error) => Err(error),
         };
         proof {
-            assert forall |i: int| 0 <= i < self.outgoing@.len()
-                implies self.queued_send_is_recorded(#[trigger] self.outgoing@[i]) by {
+            assert forall |i: int| 0 <= i < self.outgoing@.len() implies ({
+                let send = #[trigger] self.outgoing@[i];
+                send.witness@.identifies(send.frame.packet, send.frame.occurrence@)
+                    && send.frame.occurrence@.host == self.host.model().id().value
+                    && send.frame.occurrence@.event < self.step_count()
+            }) by {
                 if i + 1 < queued.len() {
                     assert(self.outgoing@[i] == queued[i + 1]);
                 } else {

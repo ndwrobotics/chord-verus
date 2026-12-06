@@ -1,8 +1,8 @@
 //! Trusted operating-system I/O and the ghost transport boundary.
 
-use super::{wire, TaggedPacket, BOOTSTRAP_NODES};
+use super::{wire, QueuedSend, TaggedPacket, BOOTSTRAP_NODES};
 use crate::{
-    implementation::{network_driver::local_trace::NodeTrace, Packet},
+    implementation::Packet,
     ring::{HostID, M},
 };
 use std::{
@@ -48,7 +48,9 @@ impl SocketNode {
     ) -> (result: io::Result<(Self, [HostID; BOOTSTRAP_NODES], usize)>)
         ensures result matches Ok((_, ids, index)) ==>
             index < BOOTSTRAP_NODES && ids@[index as int].value == local_id
-                && ids@[0].value < ids@[1].value < ids@[2].value < ids@[3].value,
+                && ids@[0].value < ids@[1].value < ids@[2].value < ids@[3].value
+                && ids@.map_values(|id: HostID| id.value).to_set()
+                    == members@.map_values(|member: (u64, SocketAddr)| member.0).to_set(),
     {
         members.sort_unstable_by_key(|(id, _)| *id);
         for (index, &(id, address)) in members.iter().enumerate() {
@@ -139,13 +141,14 @@ impl SocketNode {
     /// One attempt to transmit this logical send. A failure lets the caller
     /// retry the same packet with the same ghost identity.
     #[verifier::external_body]
-    pub(super) fn try_send(&self, outgoing: TaggedPacket, Ghost(trace): Ghost<NodeTrace>) -> io::Result<bool>
-        requires trace.records_send(outgoing.packet, outgoing.occurrence@),
+    pub(super) fn try_send(&self, outgoing: QueuedSend) -> io::Result<bool>
+        requires outgoing.witness@.identifies(outgoing.frame.packet, outgoing.frame.occurrence@),
     {
-        let address = self.address_of(outgoing.packet.dst).ok_or_else(|| {
+        let packet = outgoing.frame.packet;
+        let address = self.address_of(packet.dst).ok_or_else(|| {
             io::Error::new(ErrorKind::InvalidData, "packet destination missing from member table")
         })?;
-        Ok(send(address, outgoing.packet).is_ok())
+        Ok(send(address, packet).is_ok())
     }
 }
 
