@@ -14,6 +14,13 @@ A Verus model of Chord ring maintenance, written in Rust.
    principal members, and the extended successor-list properties. The
    [convergence proof](src/system/convergence.rs) defines ideal ring states
    and proves eventual idealness under the convergence assumptions.
+4. Read the [driver contract](src/implementation/driver_contract.rs) for the
+   initialization, atomic event, failure, network, and progress conditions.
+   [`LocalDriver`](src/implementation/local_driver.rs) is the in-memory
+   implementation. Its [proofs](src/implementation/local_driver/proofs.rs)
+   show that its finite runs from bootstrap meet the refinement contract. The
+   [project assumptions](ASSUMPTIONS.md#driver-refinement-contract) describe
+   what the driver enforces and what convergence additionally requires.
 
 ## Verification status
 
@@ -38,8 +45,11 @@ A Verus model of Chord ring maintenance, written in Rust.
   assumptions. The proof establishes live first successors, correct first
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
-- [`src/implementation/`](src/implementation/) is a scaffold for the executable
-  protocol and its refinement proofs.
+- Verus checks that conforming driver traces refine `SpecExecution` and that
+  the in-memory dispatcher establishes the contract for its recorded finite
+  prefixes from bootstrap. [Driver contract](src/implementation/driver_contract.rs) ·
+  [In-memory driver](src/implementation/local_driver.rs) ·
+  [LocalDriver proofs](src/implementation/local_driver/proofs.rs)
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

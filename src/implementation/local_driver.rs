@@ -1,6 +1,13 @@
-//! In-memory dispatcher for maintenance and membership events.
+//! In-memory implementation of the [driver contract](super::driver_contract).
+//!
+//! The caller selects one event at a time. The shared host map supplies the
+//! pre-state for joins and timeouts and lets the driver check failure guards.
+//! Indexed packet delivery permits replay, reordering, and delayed snapshots.
+//! The checked counters and caller-selected schedule give a finite trace
+//! guarantee from bootstrap. Fairness and the ring-preservation premises of
+//! convergence require separate evidence about a run.
 
-use super::{CounterExhausted, Delivery, DiscardReason, HostState, Packet};
+use super::{driver_contract::DriverSnapshot, CounterExhausted, Delivery, DiscardReason, HostState, Packet};
 use crate::{
     hosts::R,
     ring::{between_exec, HostID},
@@ -13,15 +20,23 @@ use vstd::prelude::*;
 mod tests;
 
 #[cfg(verus_keep_ghost)]
+mod proofs;
+
+#[cfg(verus_keep_ghost)]
 use super::{
-    proofs::{history_can_deliver, model_history, model_history_push, model_hosts_insert},
+    driver_contract::{
+        commits_host_action, records_network_action,
+    },
     refinement::{
-        discard_reason, executes, executes_delivery, local_failure, model_hosts, model_packet, packet_transition,
-        refines_delivery, refines_step, timer_transition,
+        executes, executes_delivery, model_hosts, model_packet, refines_delivery, refines_step,
     },
 };
 #[cfg(verus_keep_ghost)]
-use crate::{hosts::{self, HostAction}, ring::{between, M}, system::SpecState};
+use crate::{hosts::HostAction, ring::{between, M}, system::SpecState};
+#[cfg(verus_keep_ghost)]
+use proofs::{
+    history_can_deliver, model_history, model_history_empty, model_history_push, model_hosts_insert,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
 
@@ -43,51 +58,18 @@ pub(crate) enum Outcome {
     Applied { sent_index: Option<usize> },
 }
 
-impl Event {
-    pub(crate) open spec fn labels(
-        self, outcome: Result<Outcome, CounterExhausted>, id: HostID, label: SystemAction,
-        history: Seq<Packet>, send_origins: Seq<nat>,
-    ) -> bool {
-        match outcome {
-            Ok(Outcome::Ignored) | Err(_) => label == SystemAction::Stutter,
-            Ok(Outcome::Discarded(reason)) => match (self, label) {
-                (Self::Deliver { sent_index }, SystemAction::Host {
-                    id: actor, action, sent: None, received_from: Some(origin),
-                }) => actor == id && (sent_index as nat) < history.len()
-                    && origin == send_origins[sent_index as int]
-                    && action == reason.model(history[sent_index as int].model()),
-                _ => false,
-            },
-            Ok(Outcome::Applied { .. }) => match label {
-                SystemAction::Host { id: actor, action, received_from, .. } =>
-                    actor == id && match self {
-                        Self::Stabilize => action is StartStabilize && received_from.is_none(),
-                        Self::Timeout { .. } => action is Timeout && received_from.is_none(),
-                        Self::Deliver { sent_index } => (sent_index as nat) < history.len()
-                            && action == (HostAction::HandlePacket { packet: history[sent_index as int].model() })
-                            && received_from == Some(send_origins[sent_index as int]),
-                        Self::Join { contact } => action == (HostAction::Join { contact }) && received_from.is_none(),
-                        Self::Fail => action is Fail && received_from.is_none(),
-                        Self::Register => false,
-                    },
-                SystemAction::Register { id: registered } => self is Register && registered == id,
-                _ => false,
-            },
-        }
-    }
-}
-
 /// Keeps a sent-packet history. Delivery by index permits delay, duplication, and reordering.
-pub(crate) struct Driver {
+pub(crate) struct LocalDriver {
     hosts: HashMap<u64, HostState>,
     history: Vec<Packet>,
     actions: Ghost<Seq<SystemAction>>,
     send_edges: Ghost<Seq<nat>>,
+    snapshots: Ghost<Seq<DriverSnapshot>>,
 }
 
-impl Driver {
-    pub(crate) closed spec fn model(&self) -> SpecState {
-        SpecState::from_parts(model_hosts(self.hosts@), model_history(self.history@))
+impl LocalDriver {
+    pub(crate) closed spec fn snapshot(&self) -> DriverSnapshot {
+        DriverSnapshot { hosts: self.hosts@, sent_packets: model_history(self.history@) }
     }
 
     pub(crate) closed spec fn sent_packets(&self) -> Seq<Packet> {
@@ -102,17 +84,8 @@ impl Driver {
         self.send_edges@
     }
 
-    pub(crate) closed spec fn valid_provenance(&self) -> bool {
-        self.send_edges@.len() == self.history@.len()
-            && forall |index: int| 0 <= index < self.history@.len() ==> {
-                let edge = #[trigger] self.send_edges@[index];
-                edge < self.actions@.len()
-                    && self.actions@[edge as int].sent_packet() == Some(self.history@[index].model())
-            }
-            && forall |earlier: int, later: int|
-                #![trigger self.send_edges@[earlier], self.send_edges@[later]]
-                0 <= earlier < later < self.send_edges@.len()
-                    ==> self.send_edges@[earlier] < self.send_edges@[later]
+    pub(crate) closed spec fn snapshots(&self) -> Seq<DriverSnapshot> {
+        self.snapshots@
     }
 
     /// Starts with four live positions in clockwise order and an empty packet history.
@@ -121,6 +94,9 @@ impl Driver {
             driver.model().init(),
             driver.actions().len() == 0,
             driver.valid_provenance(),
+            driver.valid_trace(),
+            driver.execution().starts_from_bootstrap(),
+            driver.snapshots() == seq![driver.snapshot()],
     {
         let a = HostID::new(0);
         let b = HostID::new(10);
@@ -169,98 +145,31 @@ impl Driver {
             driver.actions().len() == 0,
             driver.sent_packets().len() == 0,
             driver.valid_provenance(),
+            driver.valid_trace(),
+            driver.snapshots() == seq![driver.snapshot()],
+            driver.execution().starts_from_bootstrap() == driver.model().init(),
             driver.model() == SpecState::from_parts(model_hosts(hosts@), Set::empty()),
     {
+        let ghost initial = DriverSnapshot { hosts: hosts@, sent_packets: Set::empty() };
+        let ghost snapshots = seq![initial];
         let driver = Self {
             hosts,
             history: Vec::new(),
             actions: Ghost(Seq::empty()),
             send_edges: Ghost(Seq::empty()),
+            snapshots: Ghost(snapshots),
         };
-        proof {
-            let projected = driver.history@.map_values(|packet: Packet| packet.model());
-            projected.to_set_ensures();
-            assert(projected.to_set() =~= Set::empty());
-        }
+        proof { model_history_empty(); }
         driver
     }
 
-    /// Caller-supplied maps can contain raw keys outside the identifier space.
-    pub(crate) open spec fn has_valid_registered_keys(&self) -> bool {
-        forall |id: HostID| #[trigger] self.model().host_states.contains_key(id) ==> id.well_formed()
-    }
-
-    pub(crate) open spec fn transition(&self, id: HostID, event: Event)
-        -> Option<(hosts::HostState, Option<hosts::Packet>)>
-    {
-        let states = self.model().host_states;
-        let host = states.index(id);
-        if !states.contains_key(id) || host.id() != id {
-            None
-        } else {
-            match event {
-                Event::Stabilize => host.stabilize_from_successor_req(),
-                Event::Timeout { request_id } => timer_transition(host, states, request_id),
-                Event::Deliver { sent_index } if sent_index < self.sent_packets().len() =>
-                    packet_transition(host, self.sent_packets()[sent_index as int].model()),
-                Event::Join { contact } => match host.join(states, contact) {
-                    Some(next) => Some((next, None)),
-                    None => None,
-                },
-                Event::Fail if !host.is_live()
-                    || (self.has_valid_registered_keys() && self.model().failure_guard(id)) =>
-                    match local_failure(host, states) {
-                        Some(next) => Some((next, None)),
-                        None => None,
-                    },
-                _ => None,
-            }
-        }
-    }
-
-    pub(crate) open spec fn expected_discard(&self, id: HostID, event: Event) -> Option<DiscardReason> {
-        let states = self.model().host_states;
-        match event {
-            Event::Deliver { sent_index } if sent_index < self.sent_packets().len()
-                && states.contains_key(id) && states.index(id).id() == id =>
-                discard_reason(states.index(id), self.sent_packets()[sent_index as int].model()),
-            _ => None,
-        }
-    }
-
-    /// Connects the supplied event to the outcome, including disabled and exhausted actions.
-    pub(crate) open spec fn completes(
-        &self, before: &Self, id: HostID, event: Event, result: Result<Outcome, CounterExhausted>,
-    ) -> bool {
-        if event is Register {
-            if before.model().host_states.contains_key(id) {
-                matches!(result, Ok(Outcome::Ignored))
-            } else {
-                matches!(result, Ok(Outcome::Applied { sent_index: None }))
-            }
-        } else if let Some(reason) = before.expected_discard(id, event) {
-            result matches Ok(Outcome::Discarded(actual)) && actual == reason
-        } else {
-            match before.transition(id, event) {
-                Some((next, _)) if !(event is Fail) && next.next_request_id > u64::MAX => result is Err,
-                Some((next, sent)) =>
-                    self.model().host_states == before.model().host_states.insert(id, next)
-                        && match result {
-                            Ok(Outcome::Applied { sent_index: Some(index) }) =>
-                                index < self.sent_packets().len()
-                                    && sent == Some(self.sent_packets()[index as int].model()),
-                            Ok(Outcome::Applied { sent_index: None }) => sent.is_none(),
-                            _ => false,
-                        },
-                None => matches!(result, Ok(Outcome::Ignored)),
-            }
-        }
-    }
-
     pub(crate) fn step(&mut self, id: HostID, event: Event) -> (result: Result<Outcome, CounterExhausted>)
-        requires old(self).valid_provenance(),
+        requires old(self).valid_provenance(), old(self).valid_trace(),
         ensures
             final(self).valid_provenance(),
+            final(self).valid_trace(),
+            final(self).snapshots() == old(self).snapshots().push(final(self).snapshot()),
+            final(self).execution().starts_from_bootstrap() == old(self).execution().starts_from_bootstrap(),
             final(self).completes(old(self), id, event, result),
             final(self).model().next(old(self).model()),
             !matches!(result, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
@@ -284,36 +193,15 @@ impl Driver {
                     && final(self).sent_packets() == old(self).sent_packets(),
             },
     {
-        let ghost history = self.history@;
-        let ghost actions = self.actions@;
-        let ghost send_edges = self.send_edges@;
+        let ghost previous = *self;
         let (result, Ghost(action)) = self.dispatch(id, event);
-        let ghost edge = actions.len();
-        self.actions = Ghost(actions.push(action));
+        let ghost edge = previous.actions().len();
+        self.actions = Ghost(previous.actions().push(action));
+        self.snapshots = Ghost(previous.snapshots().push(self.snapshot()));
         if let Ok(Outcome::Applied { sent_index: Some(_) }) = result {
-            self.send_edges = Ghost(send_edges.push(edge));
+            self.send_edges = Ghost(previous.send_origins().push(edge));
         }
-        proof {
-            assert forall |index: int| 0 <= index < self.history@.len() implies ({
-                let origin = #[trigger] self.send_edges@[index];
-                origin < self.actions@.len()
-                    && self.actions@[origin as int].sent_packet() == Some(self.history@[index].model())
-            }) by {
-                if index < history.len() {
-                    assert(send_edges[index] < actions.len());
-                }
-            }
-            assert forall |earlier: int, later: int|
-                #![trigger self.send_edges@[earlier], self.send_edges@[later]]
-                0 <= earlier < later < self.send_edges@.len()
-                implies self.send_edges@[earlier] < self.send_edges@[later] by {
-                if later < send_edges.len() {
-                    assert(send_edges[earlier] < send_edges[later]);
-                } else {
-                    assert(send_edges[earlier] < actions.len());
-                }
-            }
-        }
+        proof { self.prove_step(&previous, action, result); }
         result
     }
 
@@ -324,8 +212,9 @@ impl Driver {
             final(self).completes(old(self), id, event, dispatch.0),
             final(self).actions@ == old(self).actions@,
             final(self).send_edges@ == old(self).send_edges@,
-            final(self).model().next(old(self).model()),
-            final(self).model().next_with_action(old(self).model(), dispatch.1@),
+            final(self).snapshots@ == old(self).snapshots@,
+            commits_host_action(old(self).model(), final(self).model(), dispatch.1@),
+            records_network_action(old(self).model(), final(self).model(), dispatch.1@),
             dispatch.1@.has_valid_origin(old(self).actions@.len(), |t: nat| old(self).actions@[t as int]),
             event.labels(dispatch.0, id, dispatch.1@, old(self).sent_packets(), old(self).send_origins()),
             !matches!(dispatch.0, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
@@ -338,12 +227,8 @@ impl Driver {
                 _ => final(self).history@ == old(self).history@ && dispatch.1@.sent_packet().is_none(),
             },
     {
-        let ghost before = self.model();
         let ghost states = model_hosts(self.hosts@);
         let ghost history = self.history@;
-        proof {
-            before.label_stutter();
-        }
         if let Event::Register = event {
             if self.hosts.contains_key(&id.value) {
                 return (Ok(Outcome::Ignored), Ghost(SystemAction::Stutter));
@@ -351,7 +236,6 @@ impl Driver {
             let next = HostState::inactive(id);
             proof {
                 broadcast use Set::lemma_map_by_contains;
-                before.label_registration(id, next.model());
                 model_hosts_insert(self.hosts@, id, next);
             }
             self.hosts.insert(id.value, next);
@@ -421,7 +305,7 @@ impl Driver {
                     Ok(Delivery::Discarded(reason)) => {
                         let ghost discard = reason.model(packet.model());
                         proof {
-                            before.label_host_step(id, host.model(), discard, None, received_from);
+                            assert(host.model().step_with_action(&host.model(), states, discard, None));
                             assert(states.insert(id, host.model()) =~= states);
                         }
                         return (
@@ -445,7 +329,7 @@ impl Driver {
 
         let ghost label = SystemAction::Host { id, action, sent: model_packet(sent), received_from };
         proof {
-            before.label_host_step(id, next.model(), action, model_packet(sent), received_from);
+            assert(next.model().step_with_action(&host.model(), states, action, model_packet(sent)));
             model_hosts_insert(self.hosts@, id, next);
         }
         self.hosts.insert(id.value, next);
@@ -704,28 +588,8 @@ impl Driver {
             index += 1;
         }
         proof {
-            assert forall |p: HostID| #[trigger] self.model().host_states.contains_key(p)
-                implies p.well_formed() by {
-                assert(keys@.contains(p.value));
-                let i = keys@.lemma_contains_to_index(p.value);
-                assert(keys@[i] == p.value);
-            };
-            assert forall |id: HostID| self.model().is_member(id) && id != removed
-                implies #[trigger] self.model().has_live_successor_excluding(id, removed) by {
-                assert(keys@.contains(id.value));
-            };
-            if principal_count < R + 1 && self.model().failure_guard(removed) {
-                let witnesses = choose |w: Set<HostID>| w.len() >= R + 1
-                    && (forall |p: HostID| #[trigger] w.contains(p)
-                        ==> self.model().is_principal_excluding(p, removed));
-                assert(keys@.take(index as int) =~= keys@);
-                assert forall |p: HostID| #[trigger] witnesses.contains(p)
-                    implies principals.contains(p) by {
-                    assert(self.model().is_principal_excluding(p, removed));
-                    assert(keys@.contains(p.value));
-                };
-                vstd::set_lib::lemma_len_subset(witnesses, principals);
-            }
+            assert(keys@.take(index as int) =~= keys@);
+            self.prove_failure_scan(removed, keys@, principals);
         }
         principal_count == R + 1
     }

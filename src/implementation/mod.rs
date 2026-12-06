@@ -8,7 +8,8 @@ use crate::{
 };
 use vstd::prelude::*;
 
-mod driver;
+pub(crate) mod driver_contract;
+mod local_driver;
 #[cfg(verus_keep_ghost)]
 mod proofs;
 #[cfg(verus_keep_ghost)]

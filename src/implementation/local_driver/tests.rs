@@ -1,4 +1,4 @@
-use super::{Driver, Event, Outcome};
+use super::{Event, LocalDriver, Outcome};
 use crate::{
     implementation::{CounterExhausted, DiscardReason, HostState, Message},
     ring::HostID,
@@ -11,7 +11,7 @@ fn driver_delivers_only_packets_in_history() {
     let successor = HostID::new(20);
     let host = HostState::new(owner, [20, 30, 35].map(HostID::new), HostID::new(5));
     let peer = HostState::new(successor, [30, 40, 10].map(HostID::new), owner);
-    let mut driver = Driver::new(HashMap::from([(10, host), (20, peer)]));
+    let mut driver = LocalDriver::new(HashMap::from([(10, host), (20, peer)]));
 
     assert!(matches!(
         driver
@@ -67,7 +67,7 @@ fn driver_applies_rectification_without_appending_to_history() {
     let host = HostState::new(owner, [30, 40, 50].map(HostID::new), predecessor);
     let notifying_host = HostState::new(candidate, [20, 30, 40].map(HostID::new), predecessor);
     let peer = HostState::new(predecessor, [10, 20, 30].map(HostID::new), HostID::new(50));
-    let mut driver = Driver::new(HashMap::from([(10, notifying_host), (20, host), (5, peer)]));
+    let mut driver = LocalDriver::new(HashMap::from([(10, notifying_host), (20, host), (5, peer)]));
 
     assert!(matches!(
         driver.step(candidate, Event::Stabilize).unwrap(),
@@ -118,7 +118,7 @@ fn driver_rolls_back_a_successor_timeout_when_the_counter_is_exhausted() {
         next_request_id: u64::MAX - 1,
         ..HostState::new(owner, [20, 30, 40].map(HostID::new), HostID::new(5))
     };
-    let mut driver = Driver::new(HashMap::from([(10, host)]));
+    let mut driver = LocalDriver::new(HashMap::from([(10, host)]));
     assert!(matches!(
         driver.step(owner, Event::Stabilize).unwrap(),
         Outcome::Applied {
@@ -145,7 +145,7 @@ fn driver_rolls_back_a_successor_timeout_when_the_counter_is_exhausted() {
 
 #[test]
 fn driver_checks_host_and_system_failure_guards() {
-    let mut driver = Driver::bootstrap();
+    let mut driver = LocalDriver::bootstrap();
     let [contact, joining] = [0, 5].map(HostID::new);
 
     // Removing a bootstrap member would leave too few principals.
@@ -192,7 +192,7 @@ fn driver_rejects_failure_that_strands_a_survivor() {
             HostState::new(HostID::new(owner), successors.map(HostID::new), HostID::new(0)),
         );
     }
-    let mut driver = Driver::new(hosts);
+    let mut driver = LocalDriver::new(hosts);
     let removed = HostID::new(10);
 
     // Five principals would survive, but position zero would lose its only live successor.
@@ -206,7 +206,7 @@ fn driver_accepts_a_matching_reply_with_a_delayed_snapshot() {
     let [owner, successor] = [10, 20].map(HostID::new);
     let host = HostState::new(owner, [20, 40, 50].map(HostID::new), successor);
     let peer = HostState::new(successor, [30, 40, 50].map(HostID::new), owner);
-    let mut driver = Driver::new(HashMap::from([(10, host), (20, peer)]));
+    let mut driver = LocalDriver::new(HashMap::from([(10, host), (20, peer)]));
 
     assert!(matches!(
         driver.step(owner, Event::Stabilize).unwrap(),

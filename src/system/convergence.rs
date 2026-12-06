@@ -85,19 +85,19 @@ impl SpecState {
 }
 
 impl SpecExecution {
-    spec fn is_join(self, t: nat) -> bool {
+    pub(crate) open spec fn is_join(self, t: nat) -> bool {
         let before = self.trace(t);
         let after = self.trace(t + 1);
         exists |id: HostID| !before.is_member(id) && #[trigger] after.is_member(id)
     }
 
-    spec fn is_fail(self, t: nat) -> bool {
+    pub(crate) open spec fn is_fail(self, t: nat) -> bool {
         let before = self.trace(t);
         let after = self.trace(t + 1);
         exists |id: HostID| #[trigger] before.is_member(id) && !after.is_member(id)
     }
 
-    spec fn membership_stable_from(self, start: nat) -> bool {
+    pub(crate) open spec fn membership_stable_from(self, start: nat) -> bool {
         forall |t: nat| start <= t ==> !#[trigger] self.is_join(t) && !self.is_fail(t)
     }
 
@@ -110,11 +110,11 @@ impl SpecExecution {
         exists |t: nat| #[trigger] self.ideal_from(t)
     }
 
-    spec fn remains_live_from(self, id: HostID, start: nat) -> bool {
+    pub(crate) open spec fn remains_live_from(self, id: HostID, start: nat) -> bool {
         forall |t: nat| start <= t ==> #[trigger] self.trace(t).is_member(id)
     }
 
-    spec fn dispatches_send(self, dispatch_at: nat, sent_at: nat) -> bool {
+    pub(crate) open spec fn dispatches_send(self, dispatch_at: nat, sent_at: nat) -> bool {
         match (self.actions)(dispatch_at) {
             SystemAction::Host { action, received_from: Some(origin), .. } =>
                 origin == sent_at && (action is HandlePacket || action.is_discard()),
@@ -122,7 +122,7 @@ impl SpecExecution {
         }
     }
 
-    spec fn starts_stabilization(self, id: HostID, at: nat) -> bool {
+    pub(crate) open spec fn starts_stabilization(self, id: HostID, at: nat) -> bool {
         match (self.actions)(at) {
             SystemAction::Host { id: host, action, .. } => host == id && action is StartStabilize,
             _ => false,
@@ -131,7 +131,7 @@ impl SpecExecution {
 
     /// Every send whose endpoints stay live from the post-send state onward
     /// is eventually handled or discarded as stale or duplicate.
-    spec fn packets_eventually_dispatched(self) -> bool {
+    pub(crate) open spec fn packets_eventually_dispatched(self) -> bool {
         forall |sent_at: nat| {
             match #[trigger] (self.actions)(sent_at).sent_packet() {
                 Some(packet) => {
@@ -147,18 +147,20 @@ impl SpecExecution {
     }
 
     /// Every host that stays live from some point onward starts stabilization infinitely often.
-    spec fn stabilizes_infinitely_often(self) -> bool {
+    pub(crate) open spec fn stabilizes_infinitely_often(self) -> bool {
         forall |id: HostID, start: nat| #[trigger] self.remains_live_from(id, start)
             ==> exists |at: nat| start <= at && #[trigger] self.starts_stabilization(id, at)
     }
 
-    /// Fairness assumption needed for convergence: every packet is eventually processed
-    /// and every live host stabilizes infinitely often.
-    spec fn is_fair(self) -> bool {
+    /// Packet dispatch and stabilization progress for continuously live endpoints.
+    pub(crate) open spec fn is_fair(self) -> bool {
         self.packets_eventually_dispatched() && self.stabilizes_infinitely_often()
     }
 
-    spec fn invariant_preservation_assumptions(self) -> bool {
+    /// Joins must preserve the invariant and live-host well-formedness.
+    /// A non-join step that installs a stabilization snapshot needs the current
+    /// successor list of a live sender when the receiver's list changes.
+    pub(crate) closed spec fn invariant_preservation_assumptions(self) -> bool {
         forall |t: nat| {
             let before = self.trace(t);
             let after = self.trace(t + 1);
@@ -643,7 +645,7 @@ ensures
 }
 
 /// A valid, fair execution with stable membership eventually stays ideal.
-proof fn protocol_convergence(execution: SpecExecution, stable_from: nat)
+pub(crate) proof fn protocol_convergence(execution: SpecExecution, stable_from: nat)
     requires
         execution.is_valid(),
         execution.is_fair(),

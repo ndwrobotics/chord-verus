@@ -13,7 +13,7 @@ impl Delivery {
 
 #[test]
 fn driver_accepts_a_caller_selected_ring() {
-    use super::driver::{Driver, Event, Outcome};
+    use super::local_driver::{LocalDriver, Event, Outcome};
 
     let [a, b, c, d] = [5, 15, 25, 0x7fff_ffff_ffff_ffff].map(HostID::new);
     let hosts = HashMap::from([
@@ -22,7 +22,7 @@ fn driver_accepts_a_caller_selected_ring() {
         (c.value, HostState::new(c, [d, a, b], b)),
         (d.value, HostState::new(d, [a, b, c], c)),
     ]);
-    let mut driver = Driver::new(hosts);
+    let mut driver = LocalDriver::new(hosts);
     assert!(matches!(
         driver.step(d, Event::Stabilize).unwrap(),
         Outcome::Applied { sent_index: Some(0) }
