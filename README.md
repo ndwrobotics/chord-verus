@@ -21,6 +21,13 @@ A Verus model of Chord ring maintenance, written in Rust.
    show that its finite runs from bootstrap meet the refinement contract. The
    [project assumptions](ASSUMPTIONS.md#driver-refinement-contract) describe
    what the driver enforces and what convergence additionally requires.
+5. [`NetworkNode`](src/implementation/network_node.rs) runs the TCP transport
+   and maintenance loop on one node per process. The ghost
+   [`NetworkDriver`](src/implementation/network_driver/network_driver.rs) defines
+   the collective execution and states the refinement theorem. The
+   [proofs](src/implementation/network_driver/proofs.rs) establish the theorem,
+   and the [host adapters](src/implementation/network_driver/host_steps.rs)
+   supply the local event facts.
 
 ## Verification status
 
@@ -50,8 +57,35 @@ A Verus model of Chord ring maintenance, written in Rust.
   prefixes from bootstrap. [Driver contract](src/implementation/driver_contract.rs) ·
   [In-memory driver](src/implementation/local_driver.rs) ·
   [LocalDriver proofs](src/implementation/local_driver/proofs.rs)
+- Verus checks that the executable TCP event loop records the host transitions
+  and retains send-occurrence identities through its queues.
+  [`NetworkDriver::refine`](src/implementation/network_driver/network_driver.rs)
+  takes the executable nodes and proves a valid `DriverExecution` prefix from
+  their logs, given a common bootstrap, the deployment's interleaving, and the
+  correspondence supplied by the trusted socket boundary. Loopback tests
+  exercise the transport and scheduler.
+  [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 
 See [TODO.md](TODO.md) for tracked model gaps.
+
+## Run the TCP driver
+
+Run one command in each of four terminals for a local ring.
+
+```powershell
+cargo run --bin chord-node -- 0  0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+cargo run --bin chord-node -- 10 0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+cargo run --bin chord-node -- 20 0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+cargo run --bin chord-node -- 30 0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+```
+
+Across machines, use each machine's reachable IP address and keep the same
+member table on all four. The binary constructs a node with
+`NetworkNode::bind(local_id, members)` and calls `node.run()`, which waits
+10 ms between iterations. Embedders can call `node.step()` on their own
+schedule or use the `initialize` and `event_loop` driver functions.
+The node runs a fixed-membership ring on a trusted network with eventual
+packet delivery. [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 
 ## Prerequisites
 

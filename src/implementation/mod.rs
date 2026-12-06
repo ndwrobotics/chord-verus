@@ -10,6 +10,8 @@ use vstd::prelude::*;
 
 pub(crate) mod driver_contract;
 mod local_driver;
+pub mod network_driver;
+pub mod network_node;
 #[cfg(verus_keep_ghost)]
 mod proofs;
 #[cfg(verus_keep_ghost)]
