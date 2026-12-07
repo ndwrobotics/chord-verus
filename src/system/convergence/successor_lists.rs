@@ -196,7 +196,7 @@ impl SpecExecution {
                 self.same_membership_at(fixed_from, fixed_from, prev);
                 self.same_membership_at(fixed_from, fixed_from, until);
                 self.invariant_holds_at(prev);
-                assert(!self.is_join(prev));
+                self.covered_non_join_step(prev);
                 let source = after.changed_successor_list_source(before, member);
 
                 self.live_first_is_best(fixed_from, member);

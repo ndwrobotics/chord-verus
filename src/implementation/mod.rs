@@ -8,7 +8,10 @@ use crate::{
 };
 use vstd::prelude::*;
 
-mod driver;
+pub(crate) mod driver_contract;
+mod local_driver;
+pub mod network_driver;
+pub mod network_node;
 #[cfg(verus_keep_ghost)]
 mod proofs;
 #[cfg(verus_keep_ghost)]
@@ -95,11 +98,11 @@ impl HostState {
     /// Constructs a live host for bootstrap. System-wide bootstrap checks belong to the driver.
     pub(crate) fn new(id: HostID, successors: [HostID; R], predecessor: HostID) -> (host: Self)
         ensures
-            host.model().id() == id,
-            host.model().successors() == successors@,
-            host.model().is_live(),
-            host.model().has_initial_request_state(),
-            host.model().has_valid_positions(),
+            host.refine().id() == id,
+            host.refine().successors() == successors@,
+            host.refine().is_live(),
+            host.refine().has_initial_request_state(),
+            host.refine().has_valid_positions(),
     {
         #[cfg(verus_keep_ghost)]
         let [first, second, third] = successors;
@@ -124,17 +127,17 @@ impl HostState {
     }
 
     pub(crate) fn inactive(id: HostID) -> (host: Self)
-        ensures host.model().id() == id, host.model().init(),
+        ensures host.refine().id() == id, host.refine().init(),
     {
         let mut host = Self::new(id, [id; R], id);
-        let ghost live = host.model();
+        let ghost live = host.refine();
         host.is_live = false;
-        assert(host.model() == (hosts::HostState { is_live: false, ..live }));
+        assert(host.refine() == (hosts::HostState { is_live: false, ..live }));
         host
     }
 
     fn copy_state(&self) -> (copy: Self)
-        ensures copy.model() == self.model(),
+        ensures copy.refine() == self.refine(),
     {
         Self {
             handled_rectify_triggers: self.handled_rectify_triggers.clone(),
@@ -145,14 +148,14 @@ impl HostState {
     /// Joins using the contact's state before this transition.
     pub(crate) fn join(&self, hosts_before: &HashMap<u64, Self>, contact: HostID) -> (result: Option<Self>)
         ensures
-            self.model().join(model_hosts(hosts_before@), contact) == match result {
-                Some(next) => Some(next.model()),
+            self.refine().join(model_hosts(hosts_before@), contact) == match result {
+                Some(next) => Some(next.refine()),
                 None => None,
             },
             match result {
-                Some(next) => next.model().id() == self.model().id() && next.model().is_live()
-                    && next.model().step_with_action(
-                        &self.model(), model_hosts(hosts_before@), hosts::HostAction::Join { contact }, None,
+                Some(next) => next.refine().id() == self.refine().id() && next.refine().is_live()
+                    && next.refine().step_with_action(
+                        &self.refine(), model_hosts(hosts_before@), hosts::HostAction::Join { contact }, None,
                     ),
                 None => true,
             },
@@ -174,7 +177,7 @@ impl HostState {
                     pending_request: None,
                     ..self.copy_state()
                 };
-                assert(self.model().join(model_hosts(hosts_before@), contact) == Some(next.model()));
+                assert(self.refine().join(model_hosts(hosts_before@), contact) == Some(next.refine()));
                 Some(next)
             },
             _ => None,
@@ -184,14 +187,14 @@ impl HostState {
     /// Computes the host-local failure transition. The driver must also check the system invariant.
     fn fail(&self, hosts_before: &HashMap<u64, Self>) -> (result: Option<Self>)
         ensures
-            local_failure(self.model(), model_hosts(hosts_before@)) == match result {
-                Some(next) => Some(next.model()),
+            local_failure(self.refine(), model_hosts(hosts_before@)) == match result {
+                Some(next) => Some(next.refine()),
                 None => None,
             },
             match result {
-                Some(next) => next.model().id() == self.model().id() && !next.model().is_live()
-                    && next.model().step_with_action(
-                        &self.model(), model_hosts(hosts_before@), hosts::HostAction::Fail, None,
+                Some(next) => next.refine().id() == self.refine().id() && !next.refine().is_live()
+                    && next.refine().step_with_action(
+                        &self.refine(), model_hosts(hosts_before@), hosts::HostAction::Fail, None,
                     ),
                 None => true,
             },
@@ -200,7 +203,7 @@ impl HostState {
         let owner = self.id;
         proof {
             assert(self.successors@ =~= seq![first, second, third]);
-            local_failure_matches_checks(self.model(), model_hosts(hosts_before@), first, second, third);
+            local_failure_matches_checks(self.refine(), model_hosts(hosts_before@), first, second, third);
         }
         if first.value == owner.value || second.value == owner.value || third.value == owner.value
             || first.value == third.value
@@ -222,7 +225,7 @@ impl HostState {
     }
 
     fn send_request(self, dst: HostID, msg: Message) -> (result: EventResult)
-        ensures executes(result, Some(self.model().send_request(dst, msg.model()))),
+        ensures executes(result, Some(self.refine().send_request(dst, msg.model()))),
     {
         match self.next_request_id.checked_add(1) {
             Some(next_request_id) => {
@@ -239,7 +242,7 @@ impl HostState {
     }
 
     fn send_rectify_trigger(mut self, dst: HostID) -> (result: EventResult)
-        ensures executes(result, Some(self.model().send_rectify_trigger(dst))),
+        ensures executes(result, Some(self.refine().send_rectify_trigger(dst))),
     {
         let trigger_id = self.next_request_id;
         match trigger_id.checked_add(1) {
@@ -258,7 +261,7 @@ impl HostState {
 
     pub(crate) fn stabilize_from_successor_req(&self) -> (result: EventResult)
         ensures
-            executes(result, self.model().stabilize_from_successor_req()),
+            executes(result, self.refine().stabilize_from_successor_req()),
             forall |states: Map<HostID, hosts::HostState>| refines_step(result, *self, states, hosts::HostAction::StartStabilize),
     {
         if !self.is_live || self.pending_request.is_some() {
@@ -279,7 +282,7 @@ impl HostState {
     ) -> (result: EventResult)
         requires self.is_live,
         ensures executes(result,
-            self.model().stabilize_from_successor_update(src, self.id, request_id as nat, succ_list@, prdc),
+            self.refine().stabilize_from_successor_update(src, self.id, request_id as nat, succ_list@, prdc),
         ),
     {
         if src.value != self.successors[0].value {
@@ -306,7 +309,7 @@ impl HostState {
 
     fn is_stale_reply(&self, packet: Packet) -> (stale: bool)
         requires self.is_live, packet.dst == self.id,
-        ensures stale == self.model().is_stale_reply(packet.model()),
+        ensures stale == self.refine().is_stale_reply(packet.model()),
     {
         let src = packet.src.value;
         match packet.msg {
@@ -330,7 +333,7 @@ impl HostState {
     }
 
     fn has_handled_trigger(&self, sender: HostID, trigger_id: u64) -> (handled: bool)
-        ensures handled == self.model().handled_rectify_trigger((sender, trigger_id as nat)),
+        ensures handled == self.refine().handled_rectify_trigger((sender, trigger_id as nat)),
     {
         let key = trigger_key(sender, trigger_id);
         proof {
@@ -341,7 +344,7 @@ impl HostState {
 
     pub(crate) fn receive(&self, packet: Packet) -> (result: Result<Delivery, CounterExhausted>)
         ensures
-            executes_delivery(result, self.model(), packet.model()),
+            executes_delivery(result, self.refine(), packet.model()),
             forall |states: Map<HostID, hosts::HostState>|
                 refines_delivery(result, *self, states, packet.model()),
     {
@@ -366,7 +369,7 @@ impl HostState {
     fn handle_packet(&self, packet: Packet) -> (result: EventResult)
         requires self.is_live, packet.dst == self.id,
         ensures
-            executes(result, packet_transition(self.model(), packet.model())),
+            executes(result, packet_transition(self.refine(), packet.model())),
             forall |states: Map<HostID, hosts::HostState>|
                 refines_step(result, *self, states, hosts::HostAction::HandlePacket { packet: packet.model() }),
     {
@@ -407,7 +410,7 @@ impl HostState {
                 let query = Message::RectifyRequest { request_id: self.next_request_id, candidate: src };
                 let dst = self.predecessor;
                 let mut next = self.copy_state();
-                let ghost before = next.model();
+                let ghost before = next.refine();
                 let ghost keys = next.handled_rectify_triggers@.dom();
                 next.handled_rectify_triggers.insert(key, ());
                 proof {
@@ -445,7 +448,7 @@ impl HostState {
     /// Applies a timer for the current request if its peer is absent or inactive.
     pub(crate) fn handle_timeout(&self, hosts_before: &HashMap<u64, Self>, timer_id: u64) -> (result: EventResult)
         ensures
-            executes(result, timer_transition(self.model(), model_hosts(hosts_before@), timer_id)),
+            executes(result, timer_transition(self.refine(), model_hosts(hosts_before@), timer_id)),
             refines_step(result, *self, model_hosts(hosts_before@), hosts::HostAction::Timeout),
     {
         let (peer, request) = match self.pending_request {

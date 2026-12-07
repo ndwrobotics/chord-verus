@@ -14,6 +14,25 @@ A Verus model of Chord ring maintenance, written in Rust.
    principal members, and the extended successor-list properties. The
    [convergence proof](src/system/convergence.rs) defines ideal ring states
    and proves eventual idealness under the convergence assumptions.
+4. Read the [driver contract](src/implementation/driver_contract.rs) for the
+   initialization, atomic event, failure, network, and progress conditions.
+   [`HostState::refine`](src/implementation/refinement.rs) maps an executable
+   host to its protocol state.
+   [`LocalDriver`](src/implementation/local_driver.rs) is the in-memory
+   implementation. Its [proofs](src/implementation/local_driver/proofs.rs)
+   show that its finite runs from bootstrap meet the refinement contract. The
+   [project assumptions](ASSUMPTIONS.md#driver-refinement-contract) describe
+   what the driver enforces and what convergence additionally requires.
+5. [`NetworkNode`](src/implementation/network_node.rs) runs the TCP transport
+   and maintenance loop on one node per process. The ghost
+   [`NetworkDriver`](src/implementation/network_driver/network_driver.rs) defines
+   the collective execution over node states and an explicit
+   [implementation network](src/implementation/network_driver/network.rs).
+   [`ImplementationState::refine`](src/implementation/network_driver/network_driver.rs)
+   maps each global snapshot to a protocol `SpecState`. The
+   [proofs](src/implementation/network_driver/proofs.rs) establish the theorem,
+   and the [host adapters](src/implementation/network_driver/host_steps.rs)
+   supply the local event facts.
 
 ## Verification status
 
@@ -38,10 +57,77 @@ A Verus model of Chord ring maintenance, written in Rust.
   assumptions. The proof establishes live first successors, correct first
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
-- [`src/implementation/`](src/implementation/) is a scaffold for the executable
-  protocol and its refinement proofs.
+- Verus checks that conforming driver traces refine `SpecExecution` and that
+  the in-memory dispatcher establishes the contract for its recorded finite
+  prefixes from bootstrap. [Driver contract](src/implementation/driver_contract.rs) ·
+  [In-memory driver](src/implementation/local_driver.rs) ·
+  [LocalDriver proofs](src/implementation/local_driver/proofs.rs)
+- Verus checks that each successful TCP loop iteration returns one ghost
+  step record, either a host action or a stutter, and retains send-occurrence
+  witnesses through its queues.
+  [`NetworkDriver::run_once`](src/implementation/network_driver/network_driver.rs)
+  calls the scheduled node's executable event loop. `state_at` replays the
+  resulting states and receipts from bootstrap. Each edge checks the host-loop
+  contract, records any concrete send in the network state, and matches any
+  dispatch to the same concrete packet at its earlier send occurrence.
+  `NetworkDriver::is_valid` requires every prefix to be valid. The refinement
+  theorem projects any valid driver trace to a valid Chord system execution.
+  [`NetworkDriver::refine_with_invariant`](src/implementation/network_driver/network_driver.rs)
+  proves Zave's invariant and its six corollaries at every projected state when
+  list-changing stabilization replies carry a live sender's current list.
+  Loopback tests exercise the transport and local event loop.
+  [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 
 See [TODO.md](TODO.md) for tracked model gaps.
+
+## What to review by hand
+
+Verus checks the proof bodies throughout `network_driver`, as well as the
+executable entry points and host adapters against their contracts. Human review
+connects those checked contracts and theorems to the intended Chord deployment.
+
+- **Model and theorem statements.** Check what the model accepts as a valid
+  bootstrap, host step, and packet receipt. Check that the host and system
+  refinement maps preserve the state relevant to the claim, and read each
+  theorem's preconditions and conclusion.
+  [Host refinement](src/implementation/refinement.rs) ·
+  [Receipt model](src/implementation/network_driver/local_trace.rs) ·
+  [System model and theorems](src/implementation/network_driver/network_driver.rs)
+- **Trusted runtime boundary.** Review the external socket code and its
+  contracts for TCP, frame encoding and decoding, the clock, and endpoint
+  configuration. Review that the Rust launcher supplies the agreed member table
+  and calls the verified node loop.
+  [Socket code](src/implementation/network_node/socket.rs) ·
+  [Launcher](src/bin/chord-node.rs)
+- **Deployment and theorem premises.** Justify that the real node calls can be
+  represented by one global trace that preserves each node's call order and
+  links every dispatched packet to its actual send occurrence. The invariant
+  theorem additionally requires list-changing stabilization replies to carry
+  the sender's current list while the sender is live. The convergence theorem
+  also requires stable membership and progress for packet dispatch and
+  stabilization. [TCP assumptions](ASSUMPTIONS.md#tcp-deployment) ·
+  [Reply freshness](ASSUMPTIONS.md#non-join-preservation-and-stabilization-replies) ·
+  [Fairness assumptions](ASSUMPTIONS.md#packet-dispatch-and-stabilization-fairness)
+
+## Run the TCP driver
+
+Run one command in each of four terminals for a local ring.
+
+```powershell
+cargo run --bin chord-node -- 0  0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+cargo run --bin chord-node -- 10 0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+cargo run --bin chord-node -- 20 0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+cargo run --bin chord-node -- 30 0=127.0.0.1:7000 10=127.0.0.1:7001 20=127.0.0.1:7002 30=127.0.0.1:7003
+```
+
+Across machines, use each machine's reachable IP address and keep the same
+member table on all four. The binary constructs a node with
+`NetworkNode::bind(local_id, members)` and calls `node.run()`, which waits
+10 ms between iterations. Embedders can call `node.step()` on their own
+schedule and receive its I/O result and ghost step record. The `initialize`
+and `event_loop` driver functions provide the I/O-only interface.
+The node runs a fixed-membership ring on a trusted network with eventual
+packet delivery. [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 
 ## Prerequisites
 

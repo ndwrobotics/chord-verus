@@ -7,7 +7,7 @@ use crate::{
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-mod convergence;
+pub(crate) mod convergence;
 #[cfg(verus_keep_ghost)]
 mod invariant;
 #[cfg(verus_keep_ghost)]
@@ -200,35 +200,35 @@ impl SpecState {
 
 }
 
-ghost struct SpecExecution {
-    pub _trace: spec_fn(nat) -> SpecState,
-    actions: spec_fn(nat) -> SystemAction,
+pub(crate) ghost struct SpecExecution {
+    pub trace_states: spec_fn(nat) -> SpecState,
+    pub actions: spec_fn(nat) -> SystemAction,
 }
 
 impl SpecExecution {
-    spec fn trace(self, t: nat) -> SpecState {
-        (self._trace)(t)
+    pub(crate) open spec fn from_parts(
+        trace: spec_fn(nat) -> SpecState, actions: spec_fn(nat) -> SystemAction,
+    ) -> Self {
+        Self { trace_states: trace, actions }
+    }
+
+    pub(crate) open spec fn trace(self, t: nat) -> SpecState {
+        (self.trace_states)(t)
     }
 
     /// Edge `t` connects state `t` to state `t + 1`.
-    spec fn valid_step_at(self, t: nat) -> bool {
+    pub(crate) open spec fn valid_step_at(self, t: nat) -> bool {
         let label = (self.actions)(t);
         self.trace(t + 1).next_with_action(self.trace(t), label)
-            && match label {
-                SystemAction::Host { action, received_from, .. } => {
-                    match (action.received_packet(), received_from) {
-                        (Some(packet), Some(origin)) => {
-                            origin < t && (self.actions)(origin).sent_packet() == Some(packet)
-                        },
-                        (None, None) => true,
-                        _ => false,
-                    }
-                },
-                _ => true,
-            }
+            && label.has_valid_origin(t, self.actions)
     }
 
-    spec fn is_valid(self) -> bool {
+    pub(crate) open spec fn valid_prefix(self, end: nat) -> bool {
+        self.trace(0).init()
+            && forall |t: nat| t < end ==> #[trigger] self.valid_step_at(t)
+    }
+
+    pub(crate) open spec fn is_valid(self) -> bool {
         self.trace(0).init()
             && forall |t: nat| #[trigger] self.valid_step_at(t)
     }

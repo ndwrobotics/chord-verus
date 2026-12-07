@@ -85,19 +85,19 @@ impl SpecState {
 }
 
 impl SpecExecution {
-    spec fn is_join(self, t: nat) -> bool {
+    pub(crate) open spec fn is_join(self, t: nat) -> bool {
         let before = self.trace(t);
         let after = self.trace(t + 1);
         exists |id: HostID| !before.is_member(id) && #[trigger] after.is_member(id)
     }
 
-    spec fn is_fail(self, t: nat) -> bool {
+    pub(crate) open spec fn is_fail(self, t: nat) -> bool {
         let before = self.trace(t);
         let after = self.trace(t + 1);
         exists |id: HostID| #[trigger] before.is_member(id) && !after.is_member(id)
     }
 
-    spec fn membership_stable_from(self, start: nat) -> bool {
+    pub(crate) open spec fn membership_stable_from(self, start: nat) -> bool {
         forall |t: nat| start <= t ==> !#[trigger] self.is_join(t) && !self.is_fail(t)
     }
 
@@ -110,11 +110,11 @@ impl SpecExecution {
         exists |t: nat| #[trigger] self.ideal_from(t)
     }
 
-    spec fn remains_live_from(self, id: HostID, start: nat) -> bool {
+    pub(crate) open spec fn remains_live_from(self, id: HostID, start: nat) -> bool {
         forall |t: nat| start <= t ==> #[trigger] self.trace(t).is_member(id)
     }
 
-    spec fn dispatches_send(self, dispatch_at: nat, sent_at: nat) -> bool {
+    pub(crate) open spec fn dispatches_send(self, dispatch_at: nat, sent_at: nat) -> bool {
         match (self.actions)(dispatch_at) {
             SystemAction::Host { action, received_from: Some(origin), .. } =>
                 origin == sent_at && (action is HandlePacket || action.is_discard()),
@@ -122,7 +122,7 @@ impl SpecExecution {
         }
     }
 
-    spec fn starts_stabilization(self, id: HostID, at: nat) -> bool {
+    pub(crate) open spec fn starts_stabilization(self, id: HostID, at: nat) -> bool {
         match (self.actions)(at) {
             SystemAction::Host { id: host, action, .. } => host == id && action is StartStabilize,
             _ => false,
@@ -131,7 +131,7 @@ impl SpecExecution {
 
     /// Every send whose endpoints stay live from the post-send state onward
     /// is eventually handled or discarded as stale or duplicate.
-    spec fn packets_eventually_dispatched(self) -> bool {
+    pub(crate) open spec fn packets_eventually_dispatched(self) -> bool {
         forall |sent_at: nat| {
             match #[trigger] (self.actions)(sent_at).sent_packet() {
                 Some(packet) => {
@@ -147,28 +147,14 @@ impl SpecExecution {
     }
 
     /// Every host that stays live from some point onward starts stabilization infinitely often.
-    spec fn stabilizes_infinitely_often(self) -> bool {
+    pub(crate) open spec fn stabilizes_infinitely_often(self) -> bool {
         forall |id: HostID, start: nat| #[trigger] self.remains_live_from(id, start)
             ==> exists |at: nat| start <= at && #[trigger] self.starts_stabilization(id, at)
     }
 
-    /// Fairness assumption needed for convergence: every packet is eventually processed
-    /// and every live host stabilizes infinitely often.
-    spec fn is_fair(self) -> bool {
+    /// Packet dispatch and stabilization progress for continuously live endpoints.
+    pub(crate) open spec fn is_fair(self) -> bool {
         self.packets_eventually_dispatched() && self.stabilizes_infinitely_often()
-    }
-
-    spec fn invariant_preservation_assumptions(self) -> bool {
-        forall |t: nat| {
-            let before = self.trace(t);
-            let after = self.trace(t + 1);
-            if #[trigger] self.is_join(t) {
-                before.invariant() && before.live_hosts_well_formed()
-                    ==> after.invariant() && after.live_hosts_well_formed()
-            } else {
-                after.next_non_join_with_current_replies(before)
-            }
-        }
     }
 
     proof fn same_membership_step(self, at: nat)
@@ -340,7 +326,7 @@ impl SpecExecution {
             self.same_membership_at(stable_from, from, prev);
             self.same_membership_at(stable_from, prev, to);
             self.invariant_holds_at(prev);
-            assert(!self.is_join(prev));
+            self.covered_non_join_step(prev);
             self.trace(to).best_successor_index_does_not_increase(self.trace(prev), id, prev_index)
         }
     }
@@ -476,28 +462,6 @@ impl SpecExecution {
                 self.best_successor_index_at_most(stable_from, earlier, finished, id, i);
             }
             finished
-        }
-    }
-
-    // In any valid execution trace, Zave's invariant always holds, subject to
-    // the assumptions documented in invariant_preservation_assumptions.
-    proof fn invariant_holds_at(self, t: nat)
-        requires
-            self.is_valid(),
-            self.invariant_preservation_assumptions(),
-        ensures
-            self.trace(t).invariant(),
-            self.trace(t).live_hosts_well_formed(),
-        decreases t,
-    {
-        if t == 0 {
-            self.trace(0).init_establishes_invariant();
-        } else {
-            let prev = (t - 1) as nat;
-            self.invariant_holds_at(prev);
-            if !self.is_join(prev) {
-                self.trace(t).non_join_step_preserves_invariant(self.trace(prev));
-            }
         }
     }
 
@@ -643,7 +607,7 @@ ensures
 }
 
 /// A valid, fair execution with stable membership eventually stays ideal.
-proof fn protocol_convergence(execution: SpecExecution, stable_from: nat)
+pub(crate) proof fn protocol_convergence(execution: SpecExecution, stable_from: nat)
     requires
         execution.is_valid(),
         execution.is_fair(),

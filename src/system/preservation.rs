@@ -1,4 +1,4 @@
-use super::{SpecState, SystemAction};
+use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
     hosts::{Packet, R},
     ring::{between, clockwise_order, consecutive_positions_skip_none, HostID},
@@ -17,7 +17,7 @@ impl SpecState {
             && host.pending_stabilization_is_closer()
     }
 
-    pub(super) closed spec fn live_hosts_well_formed(self) -> bool {
+    pub(crate) closed spec fn live_hosts_well_formed(self) -> bool {
         forall |id: HostID| #[trigger] self.is_member(id) ==> self.live_host_well_formed(id)
     }
 
@@ -114,7 +114,7 @@ impl SpecState {
         self.first_live_successor_at_or_before(member, witness)
     }
 
-    spec fn has_current_stabilization_reply(self, received: Option<Packet>) -> bool {
+    pub(crate) open spec fn has_current_stabilization_reply(self, received: Option<Packet>) -> bool {
         match received {
             Some(packet) => match packet.stabilization_reply() {
                 Some((peer, snapshot)) =>
@@ -133,12 +133,20 @@ impl SpecState {
     }
 
     spec fn non_join_action_with_current_replies(self, prev: Self, label: SystemAction) -> bool {
-        self.next_with_action(prev, label) && match label {
+        self.next_with_action(prev, label)
+            && self.list_changing_reply_is_current(prev, label)
+            && match label {
+                SystemAction::Host { id, .. } => self.is_member(id) ==> prev.is_member(id),
+                _ => true,
+            }
+    }
+
+    pub(crate) open spec fn list_changing_reply_is_current(self, prev: Self, label: SystemAction) -> bool {
+        match label {
             SystemAction::Host { id, action, .. } => {
-                (self.is_member(id) ==> prev.is_member(id))
-                    && (self.is_member(id) && self.host_states.index(id).successors()
-                        != prev.host_states.index(id).successors()
-                        ==> prev.has_current_stabilization_reply(action.received_packet()))
+                self.is_member(id) && self.host_states.index(id).successors()
+                    != prev.host_states.index(id).successors()
+                    ==> prev.has_current_stabilization_reply(action.received_packet())
             },
             _ => true,
         }
@@ -411,6 +419,83 @@ impl SpecState {
                 assert(extended[i] == source[i - 1] && extended[i + 1] == source[i]);
             }
         }
+    }
+}
+
+impl SpecExecution {
+    /// A list-changing stabilization reply carries the live sender's list at dispatch.
+    pub(crate) open spec fn list_changing_replies_are_current(self) -> bool {
+        forall |t: nat| self.trace(t + 1).list_changing_reply_is_current(
+            self.trace(t), #[trigger] (self.actions)(t),
+        )
+    }
+
+    /// Joins preserve the invariant and well-formedness. Other edges satisfy
+    /// the checked non-join transition relation for current replies.
+    pub(crate) closed spec fn invariant_preservation_assumptions(self) -> bool {
+        forall |t: nat| {
+            let before = self.trace(t);
+            let after = self.trace(t + 1);
+            if #[trigger] self.is_join(t) {
+                before.invariant() && before.live_hosts_well_formed()
+                    ==> after.invariant() && after.live_hosts_well_formed()
+            } else {
+                after.next_non_join_with_current_replies(before)
+            }
+        }
+    }
+
+    pub(crate) proof fn establish_preservation_without_joins(self)
+        requires
+            self.is_valid(),
+            self.list_changing_replies_are_current(),
+            forall |t: nat| !#[trigger] self.is_join(t),
+        ensures self.invariant_preservation_assumptions(),
+    {
+        assert forall |t: nat| !#[trigger] self.is_join(t)
+            && self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)) by {
+            assert(self.valid_step_at(t));
+            let label = (self.actions)(t);
+            let before = self.trace(t);
+            let after = self.trace(t + 1);
+            assert(after.next_with_action(before, label));
+            assert(after.list_changing_reply_is_current(before, label));
+            if let SystemAction::Host { id, .. } = label {
+                if after.is_member(id) && !before.is_member(id) {
+                    assert(self.is_join(t));
+                }
+            }
+            assert(after.non_join_action_with_current_replies(before, label));
+        };
+    }
+
+    pub(super) proof fn covered_non_join_step(self, t: nat)
+        requires self.invariant_preservation_assumptions(), !self.is_join(t),
+        ensures self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)),
+    {
+    }
+
+    /// Induction on the prefix ending at `t`.
+    pub(crate) proof fn invariant_holds_at(self, t: nat)
+        requires
+            self.is_valid(),
+            self.invariant_preservation_assumptions(),
+        ensures
+            self.trace(t).invariant(),
+            self.trace(t).live_hosts_well_formed(),
+            self.trace(t).fixed_successor_lengths(),
+        decreases t,
+    {
+        if t == 0 {
+            self.trace(0).init_establishes_invariant();
+        } else {
+            let prev = (t - 1) as nat;
+            self.invariant_holds_at(prev);
+            if !self.is_join(prev) {
+                self.trace(t).non_join_step_preserves_invariant(self.trace(prev));
+            }
+        }
+        self.trace(t).well_formed_hosts_have_fixed_successor_lengths();
     }
 }
 

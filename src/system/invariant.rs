@@ -9,24 +9,24 @@ use vstd::set_lib::lemma_len_subset;
 verus! {
 
 impl SpecState {
-    pub(super) open spec fn extended_successor_list(self, member: HostID) -> Seq<HostID> {
+    pub(crate) open spec fn extended_successor_list(self, member: HostID) -> Seq<HostID> {
         seq![member] + self.host_states.index(member).successors()
     }
 
-    pub(super) open spec fn has_live_successor(self, member: HostID) -> bool {
+    pub(crate) open spec fn has_live_successor(self, member: HostID) -> bool {
         let successors = self.host_states.index(member).successors();
         exists |successor: HostID| #[trigger] successors.contains(successor)
             && self.is_member(successor)
     }
 
     /// Every member has a live entry in its successor list.
-    pub(super) open spec fn one_live_successor(self) -> bool {
+    pub(crate) open spec fn one_live_successor(self) -> bool {
         forall |member: HostID| #[trigger] self.is_member(member) ==> self.has_live_successor(member)
     }
 
     /// A principal is a member skipped by no adjacent pair in any member's
     /// extended successor list.
-    pub(super) open spec fn is_principal(self, candidate: HostID) -> bool {
+    pub(crate) open spec fn is_principal(self, candidate: HostID) -> bool {
         self.is_member(candidate)
             && forall |member: HostID| #[trigger] self.is_member(member) ==> {
                 let extended = self.extended_successor_list(member);
@@ -38,17 +38,17 @@ impl SpecState {
             }
     }
 
-    pub(super) open spec fn principals(self) -> Set<HostID> {
+    pub(crate) open spec fn principals(self) -> Set<HostID> {
         self.host_states.dom().filter(|id: HostID| self.is_principal(id))
     }
 
     /// At least R + 1 principal positions exist. Each position counts once.
-    pub(super) open spec fn sufficient_principals(self) -> bool {
+    pub(crate) open spec fn sufficient_principals(self) -> bool {
         self.principals().len() >= R + 1
     }
 
     /// Zave's Chord invariant (Sections IV and VI-B).
-    pub(super) open spec fn invariant(self) -> bool {
+    pub(crate) open spec fn invariant(self) -> bool {
         self.one_live_successor() && self.sufficient_principals()
     }
 
@@ -88,7 +88,7 @@ impl SpecState {
     }
 
     /// Zave assumes fixed-length successor lists independently of Invariant.
-    pub(super) open spec fn fixed_successor_lengths(self) -> bool {
+    pub(crate) open spec fn fixed_successor_lengths(self) -> bool {
         forall |member: HostID| #[trigger] self.is_member(member)
             ==> self.host_states.index(member).successors().len() == R
     }
@@ -122,7 +122,7 @@ impl SpecState {
     {
     }
 
-    pub(super) proof fn invariant_implies_successor_list_properties(self)
+    pub(crate) proof fn invariant_implies_successor_list_properties(self)
         requires
             self.invariant(),
             self.fixed_successor_lengths(),

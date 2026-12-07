@@ -1,6 +1,6 @@
-//! Proofs relating the driver's host map and sent-packet history to their model views.
+//! Proofs for executable host transitions.
 
-use super::{refinement::{local_failure, model_hosts}, HostState, Packet};
+use super::refinement::local_failure;
 use crate::{
     hosts,
     ring::{between, HostID},
@@ -8,34 +8,6 @@ use crate::{
 use vstd::prelude::*;
 
 verus! {
-
-pub(super) proof fn model_hosts_insert(states: Map<u64, HostState>, id: HostID, host: HostState)
-    ensures model_hosts(states.insert(id.value, host)) == model_hosts(states).insert(id, host.model()),
-{
-    broadcast use Set::lemma_map_by_contains;
-    assert(model_hosts(states.insert(id.value, host)) =~= model_hosts(states).insert(id, host.model()));
-}
-
-pub(super) open spec fn model_history(history: Seq<Packet>) -> Set<hosts::Packet> {
-    history.map_values(|packet: Packet| packet.model()).to_set()
-}
-
-pub(super) proof fn history_can_deliver(history: Seq<Packet>, index: int)
-    requires 0 <= index < history.len(),
-    ensures model_history(history).contains(history[index].model()),
-{
-    let projected = history.map_values(|packet: Packet| packet.model());
-    assert(projected[index] == history[index].model());
-    projected.to_set_ensures();
-}
-
-pub(super) proof fn model_history_push(history: Seq<Packet>, packet: Packet)
-    ensures model_history(history.push(packet)) == model_history(history).insert(packet.model()),
-{
-    let projected = history.map_values(|p: Packet| p.model());
-    assert(history.push(packet).map_values(|p: Packet| p.model()) =~= projected.push(packet.model()));
-    projected.lemma_push_to_set_commute(packet.model());
-}
 
 proof fn adjacent_successors_are_ordered(
     host: hosts::HostState, states: Map<HostID, hosts::HostState>, i: int,
