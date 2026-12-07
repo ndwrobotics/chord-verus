@@ -4,7 +4,7 @@ pub(super) mod host_steps;
 pub(crate) mod local_trace;
 mod network_driver;
 #[cfg(verus_keep_ghost)]
-pub(crate) use network_driver::{NetworkDriver, NodeCalls};
+pub(crate) use network_driver::{NetworkAction, NetworkDriver};
 
 use super::network_node::NetworkNode;
 use crate::hosts::R;

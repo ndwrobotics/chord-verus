@@ -61,11 +61,12 @@ A Verus model of Chord ring maintenance, written in Rust.
   step record, either a host action or a stutter, and retains send-occurrence
   witnesses through its queues.
   [`NetworkDriver::run_once`](src/implementation/network_driver/network_driver.rs)
-  calls the selected node's executable event loop. The ghost driver stores the
-  initial states and a scheduler from natural numbers to node IDs. It computes
-  each snapshot recursively from the prior snapshot and that call's receipt.
-  The refinement theorem covers the whole scheduled execution and proves that
-  it uses each actual receipt, given bootstrap and TCP send correspondence.
+  calls the scheduled node's executable event loop. Each ghost action carries
+  the scheduled node's resulting state and optional receipt. `nodes_at` replays
+  the actions from bootstrap, checking the event-loop contract and the earlier
+  send for every dispatch. It returns `None` for any invalid prefix.
+  `NetworkDriver::is_valid` requires every prefix to be valid. The refinement
+  theorem projects any valid driver trace to a valid Chord system execution.
   Loopback tests exercise the transport and local event loop.
   [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 
