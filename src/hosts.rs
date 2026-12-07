@@ -5,6 +5,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 mod proofs;
+pub(crate) mod routing;
 
 verus! {
 
@@ -13,6 +14,8 @@ pub const R: usize = 3; // Successor list length
 
 pub enum Message {
     Empty,
+    LookupRequest { request_id: nat },
+    LookupReply { request_id: nat, successor: HostID },
     StabilizeFromSuccessorReq { request_id: nat },
     StabilizeFromSuccessorReply { request_id: nat, succ_list: Seq<HostID>, prdc: HostID },
     StabilizeFromPredecessorReq { request_id: nat },
@@ -63,6 +66,7 @@ impl Packet {
 
     pub(crate) closed spec fn message(self) -> Message { self.msg }
 
+    /// IDs in the maintenance request sequence.
     pub(crate) closed spec fn query_id(self) -> Option<nat> {
         match self.msg {
             Message::StabilizeFromSuccessorReq { request_id }
@@ -72,6 +76,7 @@ impl Packet {
         }
     }
 
+    /// IDs in the maintenance request sequence.
     pub(crate) closed spec fn reply_id(self) -> Option<nat> {
         match self.msg {
             Message::StabilizeFromSuccessorReply { request_id, .. }
@@ -86,6 +91,8 @@ pub(crate) ghost enum HostAction {
     Join { contact: HostID },
     Fail,
     StartStabilize,
+    StartLookup { start: HostID, key: HostID, limit: nat },
+    LookupTimeout { request_id: nat },
     Timeout,
     HandlePacket { packet: Packet },
     DiscardStaleReply { packet: Packet },
@@ -116,9 +123,18 @@ pub struct HostState {
     pub(crate) pending_request: Option<(HostID, Message)>,
     /// The next ID for a request or rectify trigger, including across failure and rejoin.
     pub(crate) next_request_id: nat,
+    pub(crate) lookup: LookupStatus,
+    pub(crate) next_lookup_id: nat,
     /// Sender and trigger ID for every notification that started rectification here.
     /// Keeping the full history across failure and rejoin allows out-of-order delivery.
     pub(crate) handled_rectify_triggers: Set<(HostID, nat)>,
+}
+
+pub(crate) enum LookupStatus {
+    Idle,
+    Waiting { peer: HostID, key: HostID, request_id: nat, remaining: nat },
+    Found(HostID),
+    Incomplete,
 }
 
 impl HostState {
@@ -218,6 +234,7 @@ impl HostState {
 
     pub(crate) open spec fn has_initial_request_state(&self) -> bool {
         self.pending_request.is_none() && self.next_request_id == 0
+            && self.lookup is Idle && self.next_lookup_id == 0
             && self.handled_rectify_triggers.is_empty()
     }
 
@@ -256,6 +273,7 @@ impl HostState {
                     successors: host.successors,
                     predecessor: contact,
                     pending_request: None,
+                    lookup: LookupStatus::Idle,
                     ..*self
                 }),
                 _ => None,
@@ -271,6 +289,7 @@ impl HostState {
         let next = Self {
             is_live: false,
             pending_request: None,
+            lookup: LookupStatus::Idle,
             ..*self
         };
         if next.valid_successors(hosts) {
@@ -519,8 +538,16 @@ impl HostState {
             },
             HostAction::StartStabilize => sent.is_some()
                 && prev.stabilize_from_successor_req() == Some((*self, sent)),
+            HostAction::StartLookup { start, key, limit } =>
+                prev.begin_lookup(start, key, limit) == Some((*self, sent)),
+            HostAction::LookupTimeout { request_id } =>
+                prev.lookup_timeout(request_id) == Some((*self, sent)),
             HostAction::Timeout => prev.handle_timeout(hosts_before) == Some((*self, sent)),
             HostAction::HandlePacket { packet: Packet { src, dst, msg } } => match msg {
+                Message::LookupRequest { request_id } => self.eq(prev) && sent.is_some()
+                    && prev.lookup_response(src, dst, request_id) == sent,
+                Message::LookupReply { request_id, successor } =>
+                    prev.accept_lookup_reply(src, dst, request_id, successor) == Some((*self, sent)),
                 Message::StabilizeFromSuccessorReq { request_id } => {
                     self.eq(prev) && sent.is_some()
                         && prev.stabilize_from_successor_response(src, dst, request_id) == sent
@@ -562,17 +589,16 @@ impl HostState {
     }
 
     pub(crate) open spec fn is_stale_reply(&self, packet: Packet) -> bool {
-        let request = match packet.msg {
+        self.is_live && packet.dst == self.id && match packet.msg {
+            Message::LookupReply { request_id, .. } => !self.matches_lookup(packet.src, request_id),
             Message::StabilizeFromSuccessorReply { request_id, .. } =>
-                Some(Message::StabilizeFromSuccessorReq { request_id }),
+                self.pending_request != Some((packet.src, Message::StabilizeFromSuccessorReq { request_id })),
             Message::StabilizeFromPredecessorReply { request_id, .. } =>
-                Some(Message::StabilizeFromPredecessorReq { request_id }),
+                self.pending_request != Some((packet.src, Message::StabilizeFromPredecessorReq { request_id })),
             Message::RectifyResponse { request_id, candidate } =>
-                Some(Message::RectifyRequest { request_id, candidate }),
-            _ => None,
-        };
-        self.is_live && packet.dst == self.id && request.is_some()
-            && self.pending_request != Some((packet.src, request.unwrap()))
+                self.pending_request != Some((packet.src, Message::RectifyRequest { request_id, candidate })),
+            _ => false,
+        }
     }
 
     pub(crate) proof fn action_projects_to_step(

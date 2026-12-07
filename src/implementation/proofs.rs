@@ -38,7 +38,9 @@ pub(super) proof fn local_failure_matches_checks(
     broadcast use vstd::seq::group_seq_axioms;
 
     let owner = previous.id();
-    let next = hosts::HostState { is_live: false, pending_request: None, ..previous };
+    let next = hosts::HostState {
+        is_live: false, pending_request: None, lookup: hosts::LookupStatus::Idle, ..previous
+    };
     let after = states.insert(owner, next);
     let successors = next.successors();
 

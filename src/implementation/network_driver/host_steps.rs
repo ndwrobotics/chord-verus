@@ -63,7 +63,7 @@ pub(in crate::implementation) open spec fn commits_transition(
     transition: Option<(hosts::HostState, Option<hosts::Packet>)>,
 ) -> bool {
     match transition {
-        Some((next, _)) if next.next_request_id > u64::MAX =>
+        Some((next, _)) if next.next_request_id > u64::MAX || next.next_lookup_id > u64::MAX =>
             result is Err && after == before,
         Some((next, expected_send)) =>
             result matches Ok(sent) && model_packet(sent) == expected_send && after == next,

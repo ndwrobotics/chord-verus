@@ -7,7 +7,10 @@
 //! guarantee from bootstrap. Bounded maintenance and ring preservation
 //! require separate evidence about a run.
 
-use super::{driver_contract::DriverSnapshot, CounterExhausted, Delivery, DiscardReason, HostState, Packet};
+use super::{
+    driver_contract::DriverSnapshot, routing::LookupStep, CounterExhausted, Delivery, DiscardReason,
+    HostState, LookupStatus, Packet,
+};
 use crate::{
     hosts::R,
     ring::{between_exec, HostID},
@@ -16,7 +19,6 @@ use crate::{
 use std::collections::HashMap;
 use vstd::prelude::*;
 
-mod routing;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +50,8 @@ verus! {
 
 pub(crate) enum Event {
     Stabilize,
+    Lookup { start: HostID, key: HostID },
+    LookupTimeout { request_id: u64 },
     Deliver { sent_index: usize },
     Timeout { request_id: u64 },
     Register,
@@ -176,6 +180,53 @@ impl LocalDriver {
         driver
     }
 
+    /// Runs the read-only lookup against one borrowed ring snapshot.
+    pub(crate) fn lookup(&self, start: HostID, key: HostID) -> (owner: Option<HostID>)
+        requires self.model().is_ideal(),
+        ensures
+            owner.is_some() == self.model().is_member(start),
+            owner.is_some() ==> self.model().is_key_owner(key, owner.unwrap()),
+    {
+        let ghost state = self.model();
+        let ghost registered = self.hosts@.dom();
+        proof {
+            broadcast use Set::lemma_map_by_contains;
+            assert forall |id: HostID| #[trigger] state.host_states.contains_key(id) implies
+                registered.contains(id.value) by {};
+        }
+        let mut host = self.host(start)?;
+        let mut lookup = host.start_lookup(start, key, self.hosts.len(), Ghost(state), Ghost(registered))?;
+        loop
+            invariant
+                state == self.model(),
+                state.is_ideal(),
+                state.is_member(start),
+                forall |id: HostID| #[trigger] state.is_member(id) ==> registered.contains(id.value),
+                lookup.valid_for(state, registered),
+                lookup.key == key,
+                host.refine() == state.host_states.index(lookup.member),
+            decreases lookup.remaining,
+        {
+            match host.advance_lookup(lookup, Ghost(state), Ghost(registered)) {
+                LookupStep::Found(owner) => return Some(owner),
+                LookupStep::Continue(next) => {
+                    host = self.host(next.member)?;
+                    lookup = next;
+                },
+                LookupStep::Incomplete => return None,
+            }
+        }
+    }
+
+    /// Reads the current protocol lookup status of a registered host.
+    pub(crate) fn lookup_status(&self, id: HostID) -> (status: Option<LookupStatus>)
+        ensures
+            status.is_some() == self.model().host_states.contains_key(id),
+            status matches Some(value) ==> value.model() == self.model().host_states.index(id).lookup,
+    {
+        Some(self.host(id)?.lookup)
+    }
+
     pub(crate) fn step(&mut self, id: HostID, event: Event) -> (result: Result<Outcome, CounterExhausted>)
         requires old(self).valid_provenance(), old(self).valid_trace(),
         ensures
@@ -288,6 +339,19 @@ impl LocalDriver {
             Event::Stabilize => {
                 proof { action = HostAction::StartStabilize; }
                 let result = host.stabilize_from_successor_req();
+                assert(refines_step(result, *host, states, action));
+                result
+            },
+            Event::Lookup { start, key } => {
+                let limit = self.hosts.len();
+                proof { action = HostAction::StartLookup { start, key, limit: limit as nat }; }
+                let result = host.begin_lookup(start, key, limit);
+                assert(refines_step(result, *host, states, action));
+                result
+            },
+            Event::LookupTimeout { request_id } => {
+                proof { action = HostAction::LookupTimeout { request_id: request_id as nat }; }
+                let result = host.lookup_timeout(request_id);
                 assert(refines_step(result, *host, states, action));
                 result
             },

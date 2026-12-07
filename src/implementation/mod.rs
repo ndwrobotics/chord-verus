@@ -16,6 +16,8 @@ pub mod network_node;
 mod proofs;
 #[cfg(verus_keep_ghost)]
 mod refinement;
+mod routing;
+pub(crate) use routing::LookupStatus;
 #[cfg(test)]
 mod tests;
 #[cfg(verus_keep_ghost)]
@@ -33,6 +35,8 @@ verus! {
 #[derive(Clone, Copy)]
 pub enum Message {
     Empty,
+    LookupRequest { request_id: u64 },
+    LookupReply { request_id: u64, successor: HostID },
     StabilizeFromSuccessorReq { request_id: u64 },
     StabilizeFromSuccessorReply { request_id: u64, succ_list: [HostID; R], prdc: HostID },
     StabilizeFromPredecessorReq { request_id: u64 },
@@ -82,6 +86,8 @@ pub struct HostState {
     pub(crate) pending_request: Option<(HostID, Message)>,
     /// The next ID for a request or notification, including across failure and rejoin.
     pub(crate) next_request_id: u64,
+    pub(crate) lookup: LookupStatus,
+    pub(crate) next_lookup_id: u64,
     /// The high and low halves of each key hold the sender and notification ID.
     pub(crate) handled_rectify_triggers: HashMap<u128, ()>,
 }
@@ -123,6 +129,8 @@ impl HostState {
             predecessor,
             pending_request: None,
             next_request_id: 0,
+            lookup: LookupStatus::Idle,
+            next_lookup_id: 0,
             handled_rectify_triggers: HashMap::new(),
         }
     }
@@ -176,6 +184,7 @@ impl HostState {
                     successors: host.successors,
                     predecessor: contact,
                     pending_request: None,
+                    lookup: LookupStatus::Idle,
                     ..self.copy_state()
                 };
                 assert(self.refine().join(model_hosts(hosts_before@), contact) == Some(next.refine()));
@@ -219,7 +228,9 @@ impl HostState {
             || is_live_host(hosts_before, second)
             || is_live_host(hosts_before, third)
         {
-            Some(Self { is_live: false, pending_request: None, ..self.copy_state() })
+            Some(Self {
+                is_live: false, pending_request: None, lookup: LookupStatus::Idle, ..self.copy_state()
+            })
         } else {
             None
         }
@@ -314,6 +325,7 @@ impl HostState {
     {
         let src = packet.src.value;
         match packet.msg {
+            Message::LookupReply { request_id, .. } => !self.matches_lookup(packet.src, request_id),
             Message::StabilizeFromSuccessorReply { request_id, .. } => !matches!(
                 self.pending_request,
                 Some((peer, Message::StabilizeFromSuccessorReq { request_id: pending_id }))
@@ -376,6 +388,12 @@ impl HostState {
     {
         let src = packet.src;
         let reply = match packet.msg {
+            Message::LookupRequest { request_id } => Message::LookupReply {
+                request_id, successor: self.successors[0],
+            },
+            Message::LookupReply { request_id, successor } => {
+                return self.accept_lookup_reply(src, request_id, successor);
+            },
             Message::StabilizeFromSuccessorReq { request_id } => {
                 Message::StabilizeFromSuccessorReply {
                     request_id,

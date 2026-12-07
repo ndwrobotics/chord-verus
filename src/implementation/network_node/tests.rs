@@ -74,7 +74,7 @@ fn reads_a_packet_across_iterations() {
         dst: HostID::new(30),
         msg: Message::StabilizeFromSuccessorReq { request_id: 7 },
     };
-    let frame = wire::encode(packet);
+    let frame = wire::encode(packet).unwrap();
     stream.write_all(&frame[..10]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -131,7 +131,7 @@ fn a_reply_and_the_next_stabilization_take_separate_steps() {
             prdc: HostID::new(30),
         },
     };
-    stream.write_all(&wire::encode(reply)).unwrap();
+    stream.write_all(&wire::encode(reply).unwrap()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while node.host.next_request_id == 1 {
         assert!(
@@ -192,9 +192,9 @@ fn wire_frames_round_trip_and_reject_invalid_positions() {
             src: HostID::new(0),
             dst: candidate,
             msg,
-        });
+        }).unwrap();
         assert_eq!(usize::from(frame[0]), tag);
-        assert_eq!(wire::encode(wire::decode(&frame).unwrap()), frame);
+        assert_eq!(wire::encode(wire::decode(&frame).unwrap()), Some(frame));
     }
 
     let packet = Packet {
@@ -206,12 +206,16 @@ fn wire_frames_round_trip_and_reject_invalid_positions() {
             prdc: candidate,
         },
     };
-    let mut invalid = wire::encode(packet);
+    let mut invalid = wire::encode(packet).unwrap();
     invalid[25..33].copy_from_slice(&(1u64 << M).to_be_bytes());
     assert!(wire::decode(&invalid).is_none());
-    invalid = wire::encode(packet);
+    invalid = wire::encode(packet).unwrap();
     invalid[0] = u8::MAX;
     assert!(wire::decode(&invalid).is_none());
+    assert!(wire::encode(Packet { msg: Message::LookupRequest { request_id }, ..packet }).is_none());
+    assert!(wire::encode(Packet {
+        msg: Message::LookupReply { request_id, successor: candidate }, ..packet
+    }).is_none());
 }
 
 #[test]
