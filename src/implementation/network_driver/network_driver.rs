@@ -17,7 +17,7 @@ use crate::{
         driver_contract::{DriverExecution, DriverSnapshot},
         refinement::model_packet,
     },
-    system::{SpecState, SystemAction},
+    system::{SpecExecution, SpecState, SystemAction},
 };
 
 verus! {
@@ -197,6 +197,7 @@ impl NetworkDriver {
         ensures
             execution == self.execution(),
             execution.protocol_view().is_valid(),
+            forall |t: nat| !#[trigger] execution.protocol_view().is_join(t),
             forall |t: nat| #[trigger] execution.protocol_view().trace(t)
                 == self.state_at(t).unwrap().refine(),
             forall |t: nat, edge: nat| #[trigger] self.is_send_origin(t, edge)
@@ -206,6 +207,47 @@ impl NetworkDriver {
         self.prove_driver_conditions();
         let execution = self.execution();
         execution.refine_execution();
+        execution
+    }
+
+    /// Every projected snapshot satisfies Zave's invariant and its six corollaries.
+    /// A list-changing stabilization reply must carry the live sender's current list.
+    pub(crate) proof fn refine_with_invariant(self) -> (execution: SpecExecution)
+        requires
+            self.is_valid(),
+            self.execution().protocol_view().list_changing_replies_are_current(),
+        ensures
+            execution == self.execution().protocol_view(),
+            execution.is_valid(),
+            forall |t: nat| {
+                let state = #[trigger] execution.trace(t);
+                &&& state == self.state_at(t).unwrap().refine()
+                &&& state.invariant()
+                &&& state.no_duplicates()
+                &&& state.ordered_successor_lists()
+                &&& state.at_least_one_ring()
+                &&& state.at_most_one_ring()
+                &&& state.ordered_ring()
+                &&& state.connected_appendages()
+            },
+    {
+        let driver_execution = self.refine();
+        let execution = driver_execution.protocol_view();
+        execution.establish_preservation_without_joins();
+        assert forall |t: nat| {
+            let state = #[trigger] execution.trace(t);
+            &&& state.invariant()
+            &&& state.no_duplicates()
+            &&& state.ordered_successor_lists()
+            &&& state.at_least_one_ring()
+            &&& state.at_most_one_ring()
+            &&& state.ordered_ring()
+            &&& state.connected_appendages()
+        } by {
+            execution.invariant_holds_at(t);
+            execution.trace(t).invariant_implies_successor_list_properties();
+            execution.trace(t).invariant_implies_ring_properties();
+        };
         execution
     }
 }

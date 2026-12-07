@@ -72,6 +72,9 @@ A Verus model of Chord ring maintenance, written in Rust.
   dispatch to the same concrete packet at its earlier send occurrence.
   `NetworkDriver::is_valid` requires every prefix to be valid. The refinement
   theorem projects any valid driver trace to a valid Chord system execution.
+  [`NetworkDriver::refine_with_invariant`](src/implementation/network_driver/network_driver.rs)
+  proves Zave's invariant and its six corollaries at every projected state when
+  list-changing stabilization replies carry a live sender's current list.
   Loopback tests exercise the transport and local event loop.
   [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
 

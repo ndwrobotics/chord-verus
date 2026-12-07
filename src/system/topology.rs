@@ -309,7 +309,7 @@ impl SpecState {
         }
     }
 
-    pub(super) proof fn invariant_implies_ring_properties(self)
+    pub(crate) proof fn invariant_implies_ring_properties(self)
         requires
             self.invariant(),
         ensures

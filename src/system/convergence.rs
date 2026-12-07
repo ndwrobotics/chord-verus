@@ -157,22 +157,6 @@ impl SpecExecution {
         self.packets_eventually_dispatched() && self.stabilizes_infinitely_often()
     }
 
-    /// Joins must preserve the invariant and live-host well-formedness.
-    /// A non-join step that installs a stabilization snapshot needs the current
-    /// successor list of a live sender when the receiver's list changes.
-    pub(crate) closed spec fn invariant_preservation_assumptions(self) -> bool {
-        forall |t: nat| {
-            let before = self.trace(t);
-            let after = self.trace(t + 1);
-            if #[trigger] self.is_join(t) {
-                before.invariant() && before.live_hosts_well_formed()
-                    ==> after.invariant() && after.live_hosts_well_formed()
-            } else {
-                after.next_non_join_with_current_replies(before)
-            }
-        }
-    }
-
     proof fn same_membership_step(self, at: nat)
         requires !self.is_join(at), !self.is_fail(at),
         ensures forall |id: HostID| #[trigger] self.trace(at + 1).is_member(id) == self.trace(at).is_member(id),
@@ -342,7 +326,7 @@ impl SpecExecution {
             self.same_membership_at(stable_from, from, prev);
             self.same_membership_at(stable_from, prev, to);
             self.invariant_holds_at(prev);
-            assert(!self.is_join(prev));
+            self.covered_non_join_step(prev);
             self.trace(to).best_successor_index_does_not_increase(self.trace(prev), id, prev_index)
         }
     }
@@ -478,28 +462,6 @@ impl SpecExecution {
                 self.best_successor_index_at_most(stable_from, earlier, finished, id, i);
             }
             finished
-        }
-    }
-
-    // In any valid execution trace, Zave's invariant always holds, subject to
-    // the assumptions documented in invariant_preservation_assumptions.
-    proof fn invariant_holds_at(self, t: nat)
-        requires
-            self.is_valid(),
-            self.invariant_preservation_assumptions(),
-        ensures
-            self.trace(t).invariant(),
-            self.trace(t).live_hosts_well_formed(),
-        decreases t,
-    {
-        if t == 0 {
-            self.trace(0).init_establishes_invariant();
-        } else {
-            let prev = (t - 1) as nat;
-            self.invariant_holds_at(prev);
-            if !self.is_join(prev) {
-                self.trace(t).non_join_step_preserves_invariant(self.trace(prev));
-            }
         }
     }
 

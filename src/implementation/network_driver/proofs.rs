@@ -12,6 +12,7 @@ use crate::{
         },
         network_node::NetworkNode,
     },
+    ring::HostID,
     system::SystemAction,
 };
 use vstd::prelude::*;
@@ -59,12 +60,16 @@ impl NetworkDriver {
         ensures
             self.execution().starts_from_bootstrap(),
             forall |t: nat| #[trigger] self.execution().conforms_at(t),
+            forall |t: nat| !#[trigger] self.execution().protocol_view().is_join(t),
             forall |t: nat, edge: nat| #[trigger] self.is_send_origin(t, edge)
                 ==> (self.action_at(t) matches SystemAction::Host { received_from: Some(origin), .. }
                     && origin == edge),
     {
         self.prove_initialization();
-        assert forall |t: nat| #[trigger] self.execution().conforms_at(t) by {
+        assert forall |t: nat|
+            #![trigger self.execution().conforms_at(t)]
+            #![trigger self.execution().protocol_view().is_join(t)]
+            self.execution().conforms_at(t) && !self.execution().protocol_view().is_join(t) by {
             self.prove_step(t);
         };
         assert forall |t: nat, edge: nat| #[trigger] self.is_send_origin(t, edge)
@@ -101,7 +106,7 @@ impl NetworkDriver {
 
     proof fn prove_step(self, t: nat)
         requires self.valid_step_at(t),
-        ensures self.execution().conforms_at(t),
+        ensures self.execution().conforms_at(t), !self.execution().protocol_view().is_join(t),
     {
         broadcast use Set::lemma_map_by_contains;
         broadcast use vstd::map::group_map_lemmas;
@@ -139,6 +144,14 @@ impl NetworkDriver {
             }
         }
         assert(records_network_action(before, after, label));
+        assert forall |member: HostID| #[trigger] after.is_member(member)
+            implies before.is_member(member) by {
+            if member == id {
+                assert(new_node.host_state().refine().is_live() == old_node.host_state().refine().is_live());
+            } else {
+                assert(after.host_states.index(member) == before.host_states.index(member));
+            }
+        };
     }
 
     /// Each entry comes from the concrete send recorded at a strictly earlier edge.
