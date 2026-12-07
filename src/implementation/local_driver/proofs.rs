@@ -11,7 +11,7 @@ use crate::{
         CounterExhausted, DiscardReason, HostState, Packet,
     },
     ring::HostID,
-    system::{SpecState, SystemAction},
+    system::{SpecExecution, SpecState, SystemAction},
 };
 use vstd::prelude::*;
 
@@ -66,6 +66,7 @@ impl LocalDriver {
     pub(crate) open spec fn valid_trace(&self) -> bool {
         self.snapshots().len() == self.actions().len() + 1
             && self.snapshots()[self.actions().len() as int] == self.snapshot()
+            && self.call_hosts().len() == self.actions().len()
             && forall |t: nat| t < self.actions().len() ==> #[trigger] self.execution().conforms_at(t)
     }
 
@@ -75,6 +76,107 @@ impl LocalDriver {
         ensures self.execution().protocol_view().valid_prefix(self.actions().len()),
     {
         self.execution().refine_prefix(self.actions().len());
+    }
+
+    /// A total projection for reuse of trace theorems. All edges past the
+    /// recorded prefix are stutters at the final executable snapshot.
+    pub(crate) open spec fn padded_protocol(&self) -> SpecExecution {
+        let end = self.actions().len();
+        let prefix = self.execution();
+        SpecExecution::from_parts(
+            |t: nat| if t <= end { (prefix.snapshot)(t).model() } else { self.model() },
+            |t: nat| if t < end { (prefix.action)(t) } else { SystemAction::Stutter },
+        )
+    }
+
+    pub(crate) open spec fn trace_preserves_ring(&self) -> bool {
+        let prefix = self.execution().protocol_view();
+        (forall |t: nat| t < self.actions().len() ==> #[trigger] prefix.join_preserves_at(t))
+            && (forall |t: nat| t < self.actions().len() ==> prefix.trace(t + 1)
+                .list_changing_reply_is_current(prefix.trace(t), #[trigger] (prefix.actions)(t)))
+    }
+
+    /// Every recorded snapshot satisfies Zave's invariant and its six corollaries
+    /// if joins preserve the invariant and list-changing replies are current.
+    pub(crate) proof fn refine_with_invariant(&self) -> (execution: SpecExecution)
+        requires
+            self.valid_trace(), self.execution().starts_from_bootstrap(), self.trace_preserves_ring(),
+        ensures
+            execution == self.padded_protocol(),
+            execution.is_valid(), execution.invariant_preservation_assumptions(),
+            forall |t: nat| t <= self.actions().len() ==> ({
+                let state = #[trigger] execution.trace(t);
+                state == self.snapshots()[t as int].model() && state.has_ring_safety()
+            }),
+    {
+        let execution = self.refine_padded_trace();
+        self.padded_trace_preserves_ring(execution);
+        let end = self.actions().len();
+        assert forall |t: nat| t <= end implies ({
+            let state = #[trigger] execution.trace(t);
+            state == self.snapshots()[t as int].model() && state.has_ring_safety()
+        }) by {
+            execution.ring_safety_holds_at(t);
+        };
+        execution
+    }
+
+    /// The finite projection is still a valid execution after padding with stutters.
+    proof fn refine_padded_trace(&self) -> (execution: SpecExecution)
+        requires self.valid_trace(), self.execution().starts_from_bootstrap(),
+        ensures execution == self.padded_protocol(), execution.is_valid(),
+    {
+        self.refine_trace();
+        let prefix = self.execution().protocol_view();
+        let execution = self.padded_protocol();
+        let end = self.actions().len();
+        assert(execution.trace(end) == self.model());
+        assert forall |t: nat| #[trigger] execution.valid_step_at(t) by {
+            if t < end {
+                assert(prefix.valid_step_at(t));
+                let action = (prefix.actions)(t);
+                if let SystemAction::Host { received_from: Some(origin), .. } = action {
+                    assert(origin < t);
+                    assert((execution.actions)(origin) == (prefix.actions)(origin));
+                }
+            } else {
+                self.model().label_stutter();
+            }
+        };
+        execution
+    }
+
+    /// Padding adds no joins or list-changing replies.
+    proof fn padded_trace_preserves_ring(&self, execution: SpecExecution)
+        requires
+            self.valid_trace(), self.trace_preserves_ring(),
+            execution == self.padded_protocol(), execution.is_valid(),
+        ensures execution.invariant_preservation_assumptions(),
+    {
+        let prefix = self.execution().protocol_view();
+        let end = self.actions().len();
+        assert(execution.trace(end) == self.model());
+        assert(execution.list_changing_replies_are_current()) by {
+            assert forall |t: nat| execution.trace(t + 1).list_changing_reply_is_current(
+                execution.trace(t), #[trigger] (execution.actions)(t),
+            ) by {
+                if t < end {
+                    assert(prefix.trace(t + 1).list_changing_reply_is_current(prefix.trace(t), (prefix.actions)(t)));
+                }
+            };
+        };
+        assert forall |t: nat| #[trigger] execution.join_preserves_at(t) by {
+            if t < end {
+                assert(prefix.join_preserves_at(t));
+                assert(execution.trace(t) == prefix.trace(t));
+                assert(execution.trace(t + 1) == prefix.trace(t + 1));
+                assert(prefix.is_join(t) == execution.is_join(t));
+            } else {
+                assert(execution.trace(t) == execution.trace(t + 1));
+                assert(!execution.is_join(t));
+            }
+        };
+        execution.establish_preservation();
     }
 
     pub(crate) open spec fn valid_provenance(&self) -> bool {
@@ -98,6 +200,7 @@ impl LocalDriver {
             previous.valid_trace(),
             previous.valid_provenance(),
             self.actions() == previous.actions().push(action),
+            self.call_hosts().len() == self.actions().len(),
             self.snapshots() == previous.snapshots().push(self.snapshot()),
             commits_host_action(previous.model(), self.model(), action),
             records_network_action(previous.model(), self.model(), action),

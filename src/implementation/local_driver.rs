@@ -4,8 +4,8 @@
 //! pre-state for joins and timeouts and lets the driver check failure guards.
 //! Indexed packet delivery permits replay, reordering, and delayed snapshots.
 //! The checked counters and caller-selected schedule give a finite trace
-//! guarantee from bootstrap. Fairness and the ring-preservation premises of
-//! convergence require separate evidence about a run.
+//! guarantee from bootstrap. Bounded maintenance and ring preservation
+//! require separate evidence about a run.
 
 use super::{driver_contract::DriverSnapshot, CounterExhausted, Delivery, DiscardReason, HostState, Packet};
 use crate::{
@@ -21,6 +21,9 @@ mod tests;
 
 #[cfg(verus_keep_ghost)]
 mod proofs;
+
+#[cfg(verus_keep_ghost)]
+pub(crate) mod progress;
 
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -63,6 +66,7 @@ pub(crate) struct LocalDriver {
     hosts: HashMap<u64, HostState>,
     history: Vec<Packet>,
     actions: Ghost<Seq<SystemAction>>,
+    call_hosts: Ghost<Seq<HostID>>,
     send_edges: Ghost<Seq<nat>>,
     snapshots: Ghost<Seq<DriverSnapshot>>,
 }
@@ -78,6 +82,11 @@ impl LocalDriver {
 
     pub(crate) closed spec fn actions(&self) -> Seq<SystemAction> {
         self.actions@
+    }
+
+    /// One recorded call per edge, including ignored calls and errors.
+    pub(crate) closed spec fn call_hosts(&self) -> Seq<HostID> {
+        self.call_hosts@
     }
 
     pub(crate) closed spec fn send_origins(&self) -> Seq<nat> {
@@ -156,6 +165,7 @@ impl LocalDriver {
             hosts,
             history: Vec::new(),
             actions: Ghost(Seq::empty()),
+            call_hosts: Ghost(Seq::empty()),
             send_edges: Ghost(Seq::empty()),
             snapshots: Ghost(snapshots),
         };
@@ -169,6 +179,7 @@ impl LocalDriver {
             final(self).valid_provenance(),
             final(self).valid_trace(),
             final(self).snapshots() == old(self).snapshots().push(final(self).snapshot()),
+            final(self).call_hosts() == old(self).call_hosts().push(id),
             final(self).execution().starts_from_bootstrap() == old(self).execution().starts_from_bootstrap(),
             final(self).completes(old(self), id, event, result),
             final(self).model().next(old(self).model()),
@@ -197,6 +208,7 @@ impl LocalDriver {
         let (result, Ghost(action)) = self.dispatch(id, event);
         let ghost edge = previous.actions().len();
         self.actions = Ghost(previous.actions().push(action));
+        self.call_hosts = Ghost(previous.call_hosts().push(id));
         self.snapshots = Ghost(previous.snapshots().push(self.snapshot()));
         if let Ok(Outcome::Applied { sent_index: Some(_) }) = result {
             self.send_edges = Ghost(previous.send_origins().push(edge));
@@ -211,6 +223,7 @@ impl LocalDriver {
         ensures
             final(self).completes(old(self), id, event, dispatch.0),
             final(self).actions@ == old(self).actions@,
+            final(self).call_hosts@ == old(self).call_hosts@,
             final(self).send_edges@ == old(self).send_edges@,
             final(self).snapshots@ == old(self).snapshots@,
             commits_host_action(old(self).model(), final(self).model(), dispatch.1@),

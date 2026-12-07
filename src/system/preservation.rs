@@ -8,6 +8,17 @@ use vstd::{prelude::*, set_lib::lemma_len_subset};
 verus! {
 
 impl SpecState {
+    /// Zave's invariant and the six safety properties it implies.
+    pub(crate) open spec fn has_ring_safety(self) -> bool {
+        &&& self.invariant()
+        &&& self.no_duplicates()
+        &&& self.ordered_successor_lists()
+        &&& self.at_least_one_ring()
+        &&& self.at_most_one_ring()
+        &&& self.ordered_ring()
+        &&& self.connected_appendages()
+    }
+
     spec fn live_host_well_formed(self, id: HostID) -> bool {
         let host = self.host_states.index(id);
         let successors = host.successors();
@@ -430,6 +441,12 @@ impl SpecExecution {
         )
     }
 
+    /// A remaining proof obligation for the join transition.
+    pub(crate) open spec fn join_preserves_at(self, t: nat) -> bool {
+        self.is_join(t) && self.trace(t).invariant() && self.trace(t).live_hosts_well_formed()
+            ==> self.trace(t + 1).invariant() && self.trace(t + 1).live_hosts_well_formed()
+    }
+
     /// Joins preserve the invariant and well-formedness. Other edges satisfy
     /// the checked non-join transition relation for current replies.
     pub(crate) closed spec fn invariant_preservation_assumptions(self) -> bool {
@@ -437,8 +454,7 @@ impl SpecExecution {
             let before = self.trace(t);
             let after = self.trace(t + 1);
             if #[trigger] self.is_join(t) {
-                before.invariant() && before.live_hosts_well_formed()
-                    ==> after.invariant() && after.live_hosts_well_formed()
+                self.join_preserves_at(t)
             } else {
                 after.next_non_join_with_current_replies(before)
             }
@@ -452,8 +468,19 @@ impl SpecExecution {
             forall |t: nat| !#[trigger] self.is_join(t),
         ensures self.invariant_preservation_assumptions(),
     {
+        assert forall |t: nat| #[trigger] self.join_preserves_at(t) by {};
+        self.establish_preservation();
+    }
+
+    pub(crate) proof fn establish_preservation(self)
+        requires
+            self.is_valid(),
+            self.list_changing_replies_are_current(),
+            forall |t: nat| #[trigger] self.join_preserves_at(t),
+        ensures self.invariant_preservation_assumptions(),
+    {
         assert forall |t: nat| !#[trigger] self.is_join(t)
-            && self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)) by {
+            implies self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)) by {
             assert(self.valid_step_at(t));
             let label = (self.actions)(t);
             let before = self.trace(t);
@@ -496,6 +523,15 @@ impl SpecExecution {
             }
         }
         self.trace(t).well_formed_hosts_have_fixed_successor_lengths();
+    }
+
+    pub(crate) proof fn ring_safety_holds_at(self, t: nat)
+        requires self.is_valid(), self.invariant_preservation_assumptions(),
+        ensures self.trace(t).has_ring_safety(),
+    {
+        self.invariant_holds_at(t);
+        self.trace(t).invariant_implies_successor_list_properties();
+        self.trace(t).invariant_implies_ring_properties();
     }
 }
 

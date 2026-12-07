@@ -3,11 +3,13 @@
 mod rectification;
 mod neighbors;
 mod successor_lists;
+mod progress;
+
+pub(crate) use progress::MaintenanceWindow;
 
 use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
     hosts::{HostAction, HostState, Message, Packet, R},
-    proofs::nat_induction,
     ring::{between, HostID},
 };
 use vstd::prelude::*;
@@ -21,6 +23,10 @@ spec fn at_most_k_until_live_succ(t: nat, k: nat, execution: SpecExecution) -> b
 }
 
 impl SpecState {
+    pub(crate) open spec fn live_members(self) -> Set<HostID> {
+        self.host_states.dom().filter(|id: HostID| self.is_member(id))
+    }
+
     spec fn has_correct_neighbors(self, member: HostID) -> bool {
         let host = self.host_states.index(member);
         let successor = host.successors()[0];
@@ -101,17 +107,19 @@ impl SpecExecution {
         forall |t: nat| start <= t ==> !#[trigger] self.is_join(t) && !self.is_fail(t)
     }
 
-    spec fn ideal_from(self, start: nat) -> bool {
+    pub(crate) closed spec fn ideal_from(self, start: nat) -> bool {
         forall |t: nat| start <= t ==> #[trigger] self.trace(t).is_ideal()
+    }
+
+    pub(crate) proof fn ideal_at(self, at: nat, start: nat)
+        requires self.ideal_from(start), start <= at,
+        ensures self.trace(at).is_ideal(),
+    {
     }
 
     /// The execution reaches an ideal state and stays ideal thereafter.
     pub closed spec fn eventually_ideal(self) -> bool {
         exists |t: nat| #[trigger] self.ideal_from(t)
-    }
-
-    pub(crate) open spec fn remains_live_from(self, id: HostID, start: nat) -> bool {
-        forall |t: nat| start <= t ==> #[trigger] self.trace(t).is_member(id)
     }
 
     pub(crate) open spec fn dispatches_send(self, dispatch_at: nat, sent_at: nat) -> bool {
@@ -129,34 +137,6 @@ impl SpecExecution {
         }
     }
 
-    /// Every send whose endpoints stay live from the post-send state onward
-    /// is eventually handled or discarded as stale or duplicate.
-    pub(crate) open spec fn packets_eventually_dispatched(self) -> bool {
-        forall |sent_at: nat| {
-            match #[trigger] (self.actions)(sent_at).sent_packet() {
-                Some(packet) => {
-                    let (src, dst) = packet.endpoints();
-                    self.remains_live_from(src, sent_at + 1)
-                        && self.remains_live_from(dst, sent_at + 1)
-                        ==> exists |dispatch_at: nat| sent_at < dispatch_at
-                            && #[trigger] self.dispatches_send(dispatch_at, sent_at)
-                },
-                None => true,
-            }
-        }
-    }
-
-    /// Every host that stays live from some point onward starts stabilization infinitely often.
-    pub(crate) open spec fn stabilizes_infinitely_often(self) -> bool {
-        forall |id: HostID, start: nat| #[trigger] self.remains_live_from(id, start)
-            ==> exists |at: nat| start <= at && #[trigger] self.starts_stabilization(id, at)
-    }
-
-    /// Packet dispatch and stabilization progress for continuously live endpoints.
-    pub(crate) open spec fn is_fair(self) -> bool {
-        self.packets_eventually_dispatched() && self.stabilizes_infinitely_often()
-    }
-
     proof fn same_membership_step(self, at: nat)
         requires !self.is_join(at), !self.is_fail(at),
         ensures forall |id: HostID| #[trigger] self.trace(at + 1).is_member(id) == self.trace(at).is_member(id),
@@ -172,7 +152,7 @@ impl SpecExecution {
         }
     }
 
-    proof fn same_membership_at(self, stable_from: nat, from: nat, to: nat)
+    pub(crate) proof fn same_membership_at(self, stable_from: nat, from: nat, to: nat)
         requires self.membership_stable_from(stable_from), stable_from <= from <= to,
         ensures forall |id: HostID| #[trigger] self.trace(to).is_member(id) == self.trace(from).is_member(id),
         decreases to - from,
@@ -189,18 +169,13 @@ impl SpecExecution {
         }
     }
 
-    proof fn stabilization_at_or_after(self, stable_from: nat, from: nat, id: HostID) -> (at: nat)
+    proof fn stabilization_at_or_after(self, window: MaintenanceWindow, from: nat, id: HostID) -> (at: nat)
         requires
-            self.membership_stable_from(stable_from), self.stabilizes_infinitely_often(),
-            stable_from <= from, self.trace(from).is_member(id),
-        ensures from <= at, self.starts_stabilization(id, at),
+            self.bounded_starts(window), window.stable_from <= from, from + window.gap <= window.end,
+            self.trace(from).is_member(id),
+        ensures from <= at < from + window.gap, self.starts_stabilization(id, at),
     {
-        assert(self.remains_live_from(id, from)) by {
-            assert forall |t: nat| from <= t implies #[trigger] self.trace(t).is_member(id) by {
-                self.same_membership_at(stable_from, from, t);
-            }
-        }
-        choose |at: nat| from <= at && #[trigger] self.starts_stabilization(id, at)
+        choose |at: nat| from <= at < from + window.gap && #[trigger] self.starts_stabilization(id, at)
     }
 
     proof fn request_counter_does_not_decrease(self, id: HostID, from: nat, to: nat)
@@ -353,37 +328,54 @@ impl SpecExecution {
     }
 
     proof fn stabilization_improves_bound(
-        self, stable_from: nat, from: nat, id: HostID, bound: nat,
+        self, window: MaintenanceWindow, from: nat, id: HostID, bound: nat,
     ) -> (finished: nat)
         requires
             self.is_valid(), self.invariant_preservation_assumptions(),
-            self.membership_stable_from(stable_from), self.stabilizes_infinitely_often(),
-            stable_from <= from, self.trace(from).is_member(id), bound > 0,
+            self.membership_stable_from(window.stable_from), self.bounded_starts(window), self.bounded_dead_requests(window),
+            window.stable_from <= from, from + 2 * window.gap <= window.end, self.trace(from).is_member(id), bound > 0,
             exists |i: int| #[trigger] self.trace(from).is_best_succ(id, i) && i <= bound,
         ensures
-            from <= finished,
+            from <= finished <= from + 2 * window.gap,
             exists |i: int| #[trigger] self.trace(finished).is_best_succ(id, i) && i < bound,
     {
         broadcast use vstd::map::group_map_lemmas;
         broadcast use vstd::seq::group_seq_axioms;
 
-        let start = self.stabilization_at_or_after(stable_from, from, id);
+        let start = self.stabilization_at_or_after(window, from, id);
         self.stabilization_starts_request(id, start);
         let initial_host = self.trace(start).host_states.index(id);
         let query = (initial_host.successors()[0], initial_host.request_counter());
 
-        // Starting again requires an idle host, so this request finishes before then.
-        self.same_membership_at(stable_from, from, start + 1);
+        self.same_membership_at(window.stable_from, from, start + 1);
         assert(self.trace(start + 1).is_member(id));
-        let next_start = self.stabilization_at_or_after(stable_from, start + 1, id);
-        self.stabilization_starts_request(id, next_start);
+        let until = if !self.trace(start + 1).is_member(query.0) {
+            // A dead peer has a deadline for retiring this request.
+            let request = self.trace(start + 1).host_states.index(id).pending_request;
+            assert(request matches Some((peer, _)) && peer == query.0) by {
+                reveal(HostState::pending_successor_request);
+            };
+            assert(self.has_request_to_dead_peer(id, start + 1));
+            let at = choose |at: nat| start + 1 < at <= start + 1 + window.gap
+                && #[trigger] self.request_retired(id, start + 1, at);
+            assert(self.trace(at).host_states.index(id).pending_successor_request() != Some(query)) by {
+                reveal(HostState::pending_successor_request);
+            };
+            at
+        } else {
+            // The next successful start requires the current query to have retired.
+            let next_start = self.stabilization_at_or_after(window, start + 1, id);
+            self.stabilization_starts_request(id, next_start);
+            assert(start + 1 < next_start);
+            next_start
+        };
         let finish = self.pending_request_completion(
-            id, |host: HostState| host.pending_successor_request() == Some(query), start + 1, next_start,
+            id, |host: HostState| host.pending_successor_request() == Some(query), start + 1, until,
         );
         let before = self.trace(finish);
         let after = self.trace(finish + 1);
-        self.same_membership_at(stable_from, from, finish);
-        self.same_membership_at(stable_from, from, finish + 1);
+        self.same_membership_at(window.stable_from, from, finish);
+        self.same_membership_at(window.stable_from, from, finish + 1);
         assert(before.is_member(id) && after.is_member(id));
 
         assert(self.valid_step_at(finish));
@@ -402,7 +394,7 @@ impl SpecExecution {
         new_host.completed_successor_request_effect(&old_host, before.host_states, action, sent, query.0, query.1);
         let witness = if action is Timeout {
             let initial_index = choose |i: int| #[trigger] self.trace(from).is_best_succ(id, i) && i <= bound;
-            let index = self.best_successor_index_at_most(stable_from, from, finish, id, initial_index);
+            let index = self.best_successor_index_at_most(window.stable_from, from, finish, id, initial_index);
             assert(index > 0);
             assert(new_host.successors()[index - 1] == old_host.successors()[index]);
             assert(after.is_member(new_host.successors()[index - 1]));
@@ -410,28 +402,27 @@ impl SpecExecution {
         } else {
             let reply = action.received_packet().unwrap();
             let reply_at = self.query_reply_origin(start, finish, id, query.0, query.1, reply);
-            self.same_membership_at(stable_from, reply_at, finish + 1);
+            self.same_membership_at(window.stable_from, reply_at, finish + 1);
             0
         };
         let index = after.first_live_successor_at_or_before(id, witness);
         assert(index < bound);
-        self.best_successor_index_at_most(stable_from, finish + 1, next_start, id, index);
-        next_start
+        finish + 1
     }
 
     // If initially every host has at most `bound` dead hosts until the first live host
     // on their successor list, eventually every host will have at most `bound - 1` dead hosts
     // until the first live host on their successor list.
     proof fn stabilization_round_finishes(
-        self, stable_from: nat, from: nat, bound: nat, members: Set<HostID>,
+        self, window: MaintenanceWindow, from: nat, bound: nat, members: Set<HostID>,
     ) -> (finished: nat)
         requires
             self.is_valid(), self.invariant_preservation_assumptions(),
-            self.membership_stable_from(stable_from), self.stabilizes_infinitely_often(),
-            stable_from <= from, bound > 0, at_most_k_until_live_succ(from, bound, self),
+            self.membership_stable_from(window.stable_from), self.bounded_starts(window), self.bounded_dead_requests(window),
+            window.stable_from <= from, from + 2 * window.gap <= window.end, bound > 0, at_most_k_until_live_succ(from, bound, self),
             forall |id: HostID| #[trigger] members.contains(id) ==> self.trace(from).is_member(id),
         ensures
-            from <= finished,
+            from <= finished <= from + 2 * window.gap,
             forall |id: HostID| #[trigger] members.contains(id)
                 ==> exists |i: int| #[trigger] self.trace(finished).is_best_succ(id, i) && i < bound,
         decreases members.len(),
@@ -444,9 +435,9 @@ impl SpecExecution {
             vstd::set::lemma_set_choose_len(members);
             let member = members.choose();
             assert(self.trace(from).is_member(member));
-            let member_finished = self.stabilization_improves_bound(stable_from, from, member, bound);
+            let member_finished = self.stabilization_improves_bound(window, from, member, bound);
             let others = members.remove(member);
-            let others_finished = self.stabilization_round_finishes(stable_from, from, bound, others);
+            let others_finished = self.stabilization_round_finishes(window, from, bound, others);
             let finished = if member_finished < others_finished { others_finished } else { member_finished };
             assert forall |id: HostID| #[trigger] members.contains(id) implies
                 (exists |i: int| #[trigger] self.trace(finished).is_best_succ(id, i) && i < bound) by {
@@ -457,9 +448,9 @@ impl SpecExecution {
                     others_finished
                 };
                 let i = choose |i: int| #[trigger] self.trace(earlier).is_best_succ(id, i) && i < bound;
-                self.same_membership_at(stable_from, from, earlier);
+                self.same_membership_at(window.stable_from, from, earlier);
                 assert(self.trace(earlier).is_member(id));
-                self.best_successor_index_at_most(stable_from, earlier, finished, id, i);
+                self.best_successor_index_at_most(window.stable_from, earlier, finished, id, i);
             }
             finished
         }
@@ -507,118 +498,81 @@ impl SpecExecution {
     }
 }
 
-/// First step in stabilization proof: eventually every host has a live first entry on its successor list.
-proof fn eventually_live_first_successors(execution: SpecExecution, stable_from: nat)
+/// Each round removes one possible dead entry ahead of a live successor.
+proof fn bounded_live_first_successors(execution: SpecExecution, window: MaintenanceWindow, rounds: nat)
+    -> (finished: nat)
     requires
-        execution.is_valid(),
-        execution.stabilizes_infinitely_often(),
-        execution.membership_stable_from(stable_from),
-        execution.invariant_preservation_assumptions(),
+        execution.is_valid(), execution.bounded_starts(window), execution.bounded_dead_requests(window),
+        execution.membership_stable_from(window.stable_from), execution.invariant_preservation_assumptions(),
+        rounds <= R - 1, window.stable_from + 2 * rounds * window.gap <= window.end,
     ensures
-        exists |t: nat| t >= stable_from && at_most_k_until_live_succ(t, 0, execution),
+        window.stable_from <= finished <= window.stable_from + 2 * rounds * window.gap,
+        at_most_k_until_live_succ(finished, (R - 1 - rounds) as nat, execution),
+    decreases rounds,
 {
-    // Strategy: we prove by induction that for every 0 <= b <= R - 1, there exists
-    // a time t >= stable_from such that at time t, there are at most b dead hosts
-    // before the first live host on each successor list.
-    let exists_time_t_at_most_k_until_live_succ = |n: nat| -> bool {
-        n <= R - 1 ==> exists |t: nat, k: nat| t >= stable_from
-            && k == R - 1 - n && #[trigger] at_most_k_until_live_succ(t, k, execution)
-    };
+    broadcast use vstd::set::lemma_set_filter;
 
-    // The base case is b = R - 1. This one follows because every successor length has
-    // length R, and by assumption/invariant every successor list has at least one live entry.
-    assert(exists_time_t_at_most_k_until_live_succ(0)) by {
-        execution.invariant_holds_at(stable_from);
-        let state = execution.trace(stable_from);
+    if rounds == 0 {
+        let from = window.stable_from;
+        execution.invariant_holds_at(from);
+        let state = execution.trace(from);
         state.well_formed_hosts_have_fixed_successor_lengths();
-        let bound = (R - 1) as nat;
-        assert forall |h: HostID| #[trigger] state.is_member(h) implies
-            (exists |j: int| #[trigger] state.is_best_succ(h, j) && j <= bound) by {
-            let index = state.best_successor_is_live(h);
-            assert(index <= bound);
-        }
-        assert(at_most_k_until_live_succ(stable_from, bound, execution));
-    };
-
-    // For the inductive case:
-    assert forall |k: nat| exists_time_t_at_most_k_until_live_succ(k) implies #[trigger] exists_time_t_at_most_k_until_live_succ(k + 1) by {
-        broadcast use vstd::set::lemma_set_filter;
-
-        if k < R - 1 {
-            let (from, bound) = choose |t: nat, b: nat| t >= stable_from
-                && b == R - 1 - k && #[trigger] at_most_k_until_live_succ(t, b, execution);
-            let state = execution.trace(from);
-            let members = state.host_states.dom().filter(|id: HostID| state.is_member(id));
-
-            // Most of the work is in this lemma, the rest is boilerplate
-            let finished = execution.stabilization_round_finishes(stable_from, from, bound, members);
-
-            let tighter = (bound - 1) as nat;
-            execution.same_membership_at(stable_from, from, finished);
-            assert forall |id: HostID| #[trigger] execution.trace(finished).is_member(id) implies
-                (exists |i: int| #[trigger] execution.trace(finished).is_best_succ(id, i) && i <= tighter) by {
-                assert(members.contains(id));
-                let i = choose |i: int| #[trigger] execution.trace(finished).is_best_succ(id, i) && i < bound;
-                assert(i <= tighter);
-            }
-            assert(at_most_k_until_live_succ(finished, tighter, execution));
-        }
+        assert forall |id: HostID| #[trigger] state.is_member(id) implies
+            (exists |i: int| #[trigger] state.is_best_succ(id, i) && i <= R - 1) by {
+            let index = state.best_successor_is_live(id);
+            assert(index <= R - 1);
+        };
+        from
+    } else {
+        let previous = (rounds - 1) as nat;
+        assert(2 * previous * window.gap + 2 * window.gap == 2 * rounds * window.gap)
+            by (nonlinear_arith) requires previous + 1 == rounds;
+        let from = bounded_live_first_successors(execution, window, previous);
+        let bound = (R - 1 - previous) as nat;
+        let members = execution.trace(from).live_members();
+        let finished = execution.stabilization_round_finishes(window, from, bound, members);
+        execution.same_membership_at(window.stable_from, from, finished);
+        assert forall |id: HostID| #[trigger] execution.trace(finished).is_member(id) implies
+            (exists |i: int| #[trigger] execution.trace(finished).is_best_succ(id, i) && i <= R - 1 - rounds) by {
+            assert(members.contains(id));
+            let i = choose |i: int| #[trigger] execution.trace(finished).is_best_succ(id, i) && i < bound;
+            assert(i <= R - 1 - rounds);
+        };
+        finished
     }
-
-    // Appeal to induction and we are done
-    nat_induction((R - 1) as nat, exists_time_t_at_most_k_until_live_succ);
-    let (t, bound) = choose |t: nat, b: nat| t >= stable_from && b == 0
-        && #[trigger] at_most_k_until_live_succ(t, b, execution);
-    assert(at_most_k_until_live_succ(t, 0, execution));
 }
 
-/// Second phase: every live member eventually has correct successor and predecessor pointers.
-proof fn eventually_correct_neighbors(
-    execution: SpecExecution, stable_from: nat, from: nat,
-) -> (finished: nat)
-requires
-    execution.is_valid(),
-    execution.is_fair(),
-    execution.membership_stable_from(stable_from),
-    execution.invariant_preservation_assumptions(),
-    stable_from <= from,
-    at_most_k_until_live_succ(from, 0, execution),
-    execution.live_rectify_installations_from(from),
-ensures
-    from <= finished,
-    execution.neighbors_fixed_from(finished),
-    at_most_k_until_live_succ(finished, 0, execution),
-    forall |t: nat, member: HostID| finished <= t && #[trigger] execution.trace(t).is_member(member)
-        ==> execution.trace(t).has_correct_neighbors(member),
-{
-    // Choose a suffix where the maintenance steps have stopped changing neighbor pointers.
-    assert(execution.neighbor_repair_from(stable_from, from));
-    let finished = execution.neighbors_stop_changing(stable_from, from);
-
-    // A stabilization and its notification force the fixed pointers to agree on each edge.
-    execution.fixed_neighbors_are_reciprocal(stable_from, finished);
-
-    // Reciprocal edges exclude appendages. The existing ring invariant then supplies ordering.
-    execution.reciprocal_snapshot_is_correct(finished);
-
-    // Carry correctness along the suffix using the fixed membership and pointers.
-    execution.fixed_correct_neighbors_remain_correct(stable_from, finished);
-    finished
+/// Global edges sufficient for a stable ring with `nodes` live members.
+pub(crate) open spec fn stabilization_steps(nodes: nat, gap: nat) -> nat {
+    2 * (2 * ((R - 1) as nat) * gap) + (4 * gap) * (2 * nodes * nodes + 1)
 }
 
-/// A valid, fair execution with stable membership eventually stays ideal.
-pub(crate) proof fn protocol_convergence(execution: SpecExecution, stable_from: nat)
+/// A valid execution reaches an ideal suffix by the maintenance deadline.
+pub(crate) proof fn protocol_convergence(execution: SpecExecution, window: MaintenanceWindow) -> (finished: nat)
     requires
         execution.is_valid(),
-        execution.is_fair(),
-        execution.membership_stable_from(stable_from),
+        execution.bounded_maintenance(window),
+        execution.membership_stable_from(window.stable_from),
         execution.invariant_preservation_assumptions(),
-    ensures execution.eventually_ideal(),
+        window.stable_from
+            + stabilization_steps(execution.trace(window.stable_from).live_members().len(), window.gap)
+            <= window.end,
+    ensures
+        window.stable_from <= finished <= window.stable_from
+            + stabilization_steps(execution.trace(window.stable_from).live_members().len(), window.gap),
+        execution.ideal_from(finished),
+        execution.eventually_ideal(),
 {
-    eventually_live_first_successors(execution, stable_from);
-    let live_heads = choose |t: nat| stable_from <= t && at_most_k_until_live_succ(t, 0, execution);
-    let live_predecessors = execution.eventually_rectify_installs_live_predecessors(stable_from);
-    let from = if live_heads < live_predecessors { live_predecessors } else { live_heads };
+    let stable_from = window.stable_from;
+    let nodes = execution.trace(stable_from).live_members().len();
+    let gap = window.gap;
+    let list_steps = 2 * ((R - 1) as nat) * gap;
+    let neighbor_steps = (4 * gap) * (2 * nodes * nodes + 1);
+    assert(stabilization_steps(nodes, gap) == 2 * list_steps + neighbor_steps);
+    assert(list_steps == 4 * gap);
+    let from = stable_from + list_steps;
+    let live_heads = bounded_live_first_successors(execution, window, (R - 1) as nat);
+    execution.bounded_live_rectify_installations(window);
 
     execution.same_membership_at(stable_from, live_heads, from);
     assert forall |member: HostID| #[trigger] execution.trace(from).is_member(member) implies
@@ -628,10 +582,14 @@ pub(crate) proof fn protocol_convergence(execution: SpecExecution, stable_from: 
     };
     assert(at_most_k_until_live_succ(from, 0, execution));
     assert(execution.live_rectify_installations_from(from));
-    let fixed_from = eventually_correct_neighbors(execution, stable_from, from);
+    let fixed_from = execution.bounded_reciprocal_neighbors(window, from, nodes);
+    execution.reciprocal_snapshot_is_correct(fixed_from);
+    execution.correct_neighbors_stay_fixed(stable_from, from, fixed_from);
+    execution.fixed_correct_neighbors_remain_correct(stable_from, fixed_from);
     assert(execution.membership_stable_from(fixed_from));
-    let finished = execution.eventually_correct_successor_lists(fixed_from);
+    let finished = execution.eventually_correct_successor_lists(window, fixed_from);
     assert(execution.ideal_from(finished));
+    finished
 }
 
 }

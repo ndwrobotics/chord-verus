@@ -14,7 +14,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::refinement::model_hosts;
 #[cfg(verus_keep_ghost)]
-use crate::system::{convergence::protocol_convergence, SpecExecution, SpecState};
+use crate::system::{convergence::{protocol_convergence, stabilization_steps, MaintenanceWindow}, SpecExecution, SpecState};
 
 verus! {
 
@@ -152,22 +152,25 @@ impl DriverExecution {
         };
     }
 
-    /// Convergence additionally needs a stable membership suffix, dispatches
-    /// for sends between continuously live peers, and recurring successful
-    /// stabilization starts. Join preservation and current list-changing
-    /// replies are separate premises of the current ring proof.
-    pub(crate) proof fn converge(self, stable_from: nat)
+    /// A conforming run with bounded maintenance reaches an ideal suffix.
+    pub(crate) proof fn converge(self, window: MaintenanceWindow) -> (finished: nat)
         requires
             self.starts_from_bootstrap(),
             forall |t: nat| #[trigger] self.conforms_at(t),
-            self.protocol_view().membership_stable_from(stable_from),
-            self.protocol_view().packets_eventually_dispatched(),
-            self.protocol_view().stabilizes_infinitely_often(),
+            self.protocol_view().membership_stable_from(window.stable_from),
+            self.protocol_view().bounded_maintenance(window),
             self.protocol_view().invariant_preservation_assumptions(),
-        ensures self.protocol_view().eventually_ideal(),
+            window.stable_from + stabilization_steps(
+                self.protocol_view().trace(window.stable_from).live_members().len(), window.gap,
+            ) <= window.end,
+        ensures
+            window.stable_from <= finished <= window.stable_from + stabilization_steps(
+                self.protocol_view().trace(window.stable_from).live_members().len(), window.gap,
+            ),
+            self.protocol_view().ideal_from(finished),
     {
         self.refine_execution();
-        protocol_convergence(self.protocol_view(), stable_from);
+        protocol_convergence(self.protocol_view(), window)
     }
 }
 

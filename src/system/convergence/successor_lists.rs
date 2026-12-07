@@ -1,6 +1,6 @@
 //! Convergence of successor-list tails once the ring's first successors are fixed.
 
-use super::{at_most_k_until_live_succ, SpecExecution, SpecState};
+use super::{MaintenanceWindow, at_most_k_until_live_succ, SpecExecution, SpecState};
 use crate::{
     hosts::{HostAction, HostState, R},
     ring::HostID,
@@ -123,28 +123,28 @@ impl SpecExecution {
 
     // The next stabilization start witnesses completion of the fresh request.
     proof fn refresh_extends_successor_prefix(
-        self, fixed_from: nat, from: nat, member: HostID, length: nat,
+        self, window: MaintenanceWindow, fixed_from: nat, from: nat, member: HostID, length: nat,
     ) -> (refreshed: nat)
         requires
-            self.is_valid(), self.stabilizes_infinitely_often(),
+            self.is_valid(), self.bounded_starts(window),
             self.live_successors_fixed_from(fixed_from),
-            fixed_from <= from, self.trace(fixed_from).is_member(member), 1 < length <= R,
+            window.stable_from <= fixed_from <= from, from + 2 * window.gap <= window.end, self.trace(fixed_from).is_member(member), 1 < length <= R,
             self.successor_prefixes_from(fixed_from, from, (length - 1) as nat),
         ensures
-            from <= refreshed,
+            from <= refreshed <= from + 2 * window.gap,
             self.trace(refreshed).has_successor_prefix(self.trace(fixed_from), member, length),
     {
         let ring = self.trace(fixed_from);
         let successor = ring.neighbors(member).0;
         self.live_first_is_best(fixed_from, member);
         self.same_membership_at(fixed_from, fixed_from, from);
-        let start = self.stabilization_at_or_after(fixed_from, from, member);
+        let start = self.stabilization_at_or_after(window, from, member);
         self.same_membership_at(fixed_from, fixed_from, start);
         self.stabilization_starts_request(member, start);
         self.fixed_neighbors_at(fixed_from, start, member);
         let request_id = self.trace(start).host_states.index(member).request_counter();
         self.same_membership_at(fixed_from, fixed_from, start + 1);
-        let next_start = self.stabilization_at_or_after(fixed_from, start + 1, member);
+        let next_start = self.stabilization_at_or_after(window, start + 1, member);
         self.stabilization_starts_request(member, next_start);
 
         let pending = |host: HostState| host.pending_successor_request() == Some((successor, request_id));
@@ -212,16 +212,16 @@ impl SpecExecution {
 
     // Wait until each of the finitely many members has refreshed once in this round.
     proof fn successor_list_round_finishes(
-        self, fixed_from: nat, from: nat, length: nat, members: Set<HostID>,
+        self, window: MaintenanceWindow, fixed_from: nat, from: nat, length: nat, members: Set<HostID>,
     ) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(), self.stabilizes_infinitely_often(),
+            self.is_valid(), self.invariant_preservation_assumptions(), self.bounded_starts(window),
             self.live_successors_fixed_from(fixed_from),
-            fixed_from <= from, 1 < length <= R,
+            window.stable_from <= fixed_from <= from, from + 2 * window.gap <= window.end, 1 < length <= R,
             self.successor_prefixes_from(fixed_from, from, (length - 1) as nat),
             forall |member: HostID| #[trigger] members.contains(member) ==> self.trace(fixed_from).is_member(member),
         ensures
-            from <= finished,
+            from <= finished <= from + 2 * window.gap,
             forall |at: nat, member: HostID| finished <= at && members.contains(member)
                 ==> #[trigger] self.trace(at).has_successor_prefix(self.trace(fixed_from), member, length),
         decreases members.len(),
@@ -233,9 +233,9 @@ impl SpecExecution {
         } else {
             vstd::set::lemma_set_choose_len(members);
             let member = members.choose();
-            let refreshed = self.refresh_extends_successor_prefix(fixed_from, from, member, length);
+            let refreshed = self.refresh_extends_successor_prefix(window, fixed_from, from, member, length);
             let others = members.remove(member);
-            let others_finished = self.successor_list_round_finishes(fixed_from, from, length, others);
+            let others_finished = self.successor_list_round_finishes(window, fixed_from, from, length, others);
             let finished = if refreshed < others_finished { others_finished } else { refreshed };
             assert forall |at: nat, id: HostID| finished <= at && members.contains(id)
                 implies #[trigger] self.trace(at).has_successor_prefix(self.trace(fixed_from), id, length) by {
@@ -250,12 +250,15 @@ impl SpecExecution {
     }
 
     proof fn eventually_correct_successor_prefixes(
-        self, fixed_from: nat, length: nat,
+        self, window: MaintenanceWindow, fixed_from: nat, length: nat,
     ) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(), self.stabilizes_infinitely_often(),
+            self.is_valid(), self.invariant_preservation_assumptions(), self.bounded_starts(window),
             self.live_successors_fixed_from(fixed_from), 1 <= length <= R,
-        ensures fixed_from <= finished, self.successor_prefixes_from(fixed_from, finished, length),
+            window.stable_from <= fixed_from,
+            fixed_from + 2 * (length - 1) * window.gap <= window.end,
+        ensures fixed_from <= finished <= fixed_from + 2 * (length - 1) * window.gap,
+            self.successor_prefixes_from(fixed_from, finished, length),
         decreases length,
     {
         broadcast use vstd::set::lemma_set_filter;
@@ -271,9 +274,11 @@ impl SpecExecution {
             };
             fixed_from
         } else {
-            let from = self.eventually_correct_successor_prefixes(fixed_from, (length - 1) as nat);
+            assert(2 * (length - 2) * window.gap + 2 * window.gap == 2 * (length - 1) * window.gap)
+                by (nonlinear_arith);
+            let from = self.eventually_correct_successor_prefixes(window, fixed_from, (length - 1) as nat);
             let members = ring.host_states.dom().filter(|member: HostID| ring.is_member(member));
-            let finished = self.successor_list_round_finishes(fixed_from, from, length, members);
+            let finished = self.successor_list_round_finishes(window, fixed_from, from, length, members);
             assert forall |at: nat, member: HostID| finished <= at && #[trigger] self.trace(at).is_member(member)
                 implies self.trace(at).has_successor_prefix(ring, member, length) by {
                 self.same_membership_at(fixed_from, fixed_from, at);
@@ -284,17 +289,18 @@ impl SpecExecution {
     }
 
     /// Third phase: successive stabilization rounds make all list entries correct.
-    pub(super) proof fn eventually_correct_successor_lists(self, fixed_from: nat) -> (finished: nat)
+    pub(super) proof fn eventually_correct_successor_lists(self, window: MaintenanceWindow, fixed_from: nat) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(), self.stabilizes_infinitely_often(),
+            self.is_valid(), self.invariant_preservation_assumptions(), self.bounded_starts(window),
             self.membership_stable_from(fixed_from), self.neighbors_fixed_from(fixed_from),
+            window.stable_from <= fixed_from, fixed_from + (2 * (R - 1)) * window.gap <= window.end,
             at_most_k_until_live_succ(fixed_from, 0, self),
             forall |at: nat, member: HostID| fixed_from <= at && #[trigger] self.trace(at).is_member(member)
                 ==> self.trace(at).has_correct_neighbors(member),
-        ensures fixed_from <= finished, self.ideal_from(finished),
+        ensures fixed_from <= finished <= fixed_from + (2 * (R - 1)) * window.gap, self.ideal_from(finished),
     {
         let ring = self.trace(fixed_from);
-        let finished = self.eventually_correct_successor_prefixes(fixed_from, R as nat);
+        let finished = self.eventually_correct_successor_prefixes(window, fixed_from, R as nat);
         assert forall |at: nat| finished <= at implies #[trigger] self.trace(at).is_ideal() by {
             self.same_membership_at(fixed_from, fixed_from, at);
             self.invariant_holds_at(at);

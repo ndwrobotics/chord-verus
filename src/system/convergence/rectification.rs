@@ -7,23 +7,19 @@
 //! 1. The first handling of a trigger starts rectification and records its
 //!    sender and sequence number. The record survives failure and rejoin, so a
 //!    repeated delivery cannot start a second rectification.
-//! 2. Only finitely many triggers were sent before membership stabilized. For
-//!    each of those that is ever handled by a surviving host, pick a later
-//!    stabilization start at that host. Starting stabilization requires an
-//!    idle host, which witnesses that its pending rectification has cleared.
-//!    Take a cutoff after all those starts. A delivery can occur arbitrarily
-//!    late, so the cutoff depends on the trace.
+//! 2. Old notifications from departed senders cannot start rectification
+//!    after the first maintenance window. A fresh stabilization in the second window
+//!    witnesses that the recipient has retired the pending rectification.
 //! 3. Trace any installation after the cutoff back through the pending request
 //!    to the trigger that started it. A trigger from before stable membership
 //!    would have had a stabilization start while its request was still pending,
 //!    a contradiction. A trigger sent during stable membership came from a live
 //!    host that is still live when the installation happens.
 //!
-//! Recurring stabilization starts are the only fairness premise for this
-//! argument. It covers predecessor assignments after either a reply or a
-//! timeout on the current predecessor query.
+//! This covers predecessor assignments after either a reply or a timeout
+//! on the current predecessor query.
 
-use super::{SpecExecution, SystemAction};
+use super::{MaintenanceWindow, SpecExecution, SystemAction};
 use crate::{hosts::{HostAction, Packet}, ring::HostID};
 use vstd::prelude::*;
 
@@ -114,19 +110,21 @@ impl SpecExecution {
         }
     }
 
-    pub(super) proof fn fair_rectify_send_is_handled(self, sent_at: nat, packet: Packet) -> (handled: nat)
+    pub(super) proof fn bounded_rectify_send_is_handled(self, window: MaintenanceWindow, sent_at: nat, packet: Packet) -> (handled: nat)
         requires
-            self.is_valid(), self.packets_eventually_dispatched(),
+            self.is_valid(), self.bounded_dispatch(window),
+            window.stable_from <= sent_at, sent_at + 1 + window.gap <= window.end,
             (self.actions)(sent_at).sent_packet() == Some(packet), packet.rectify_trigger().is_some(),
-            self.remains_live_from(packet.endpoints().0, sent_at + 1),
-            self.remains_live_from(packet.endpoints().1, sent_at + 1),
+            self.trace(sent_at + 1).is_member(packet.endpoints().0),
+            self.trace(sent_at + 1).is_member(packet.endpoints().1),
         ensures
-            sent_at < handled,
+            sent_at < handled < sent_at + 1 + window.gap,
             (self.actions)(handled) matches SystemAction::Host {
                 id, action: HostAction::HandlePacket { packet: received }, received_from: Some(origin), ..
             } && origin == sent_at && received == packet && id == packet.endpoints().1,
     {
-        let at = choose |at: nat| sent_at < at && #[trigger] self.dispatches_send(at, sent_at);
+        assert(self.live_send_recipient(sent_at) == Some(packet.endpoints().1));
+        let at = choose |at: nat| sent_at < at < sent_at + 1 + window.gap && #[trigger] self.dispatches_send(at, sent_at);
         assert(self.valid_step_at(at));
         let (id, action, sent) = match (self.actions)(at) {
             SystemAction::Host { id, action, sent, .. } => (id, action, sent),
@@ -189,35 +187,6 @@ impl SpecExecution {
         }
     }
 
-    proof fn handled_trigger_stays_recorded(
-        self, id: HostID, trigger: (HostID, nat), from: nat, to: nat,
-    )
-        requires
-            self.is_valid(), from <= to,
-            self.trace(from).host_states.contains_key(id),
-            self.trace(from).host_states.index(id).handled_rectify_trigger(trigger),
-        ensures
-            self.trace(to).host_states.contains_key(id),
-            self.trace(to).host_states.index(id).handled_rectify_trigger(trigger),
-        decreases to - from,
-    {
-        broadcast use vstd::map::group_map_lemmas;
-
-        if from < to {
-            let prev = (to - 1) as nat;
-            self.handled_trigger_stays_recorded(id, trigger, from, prev);
-            assert(self.valid_step_at(prev));
-            if let SystemAction::Host { id: acting, action, sent, .. } = (self.actions)(prev) {
-                if acting == id {
-                    let before = self.trace(prev).host_states;
-                    self.trace(to).host_states.index(id).host_action_keeps_handled_rectify_trigger(
-                        &before.index(id), before, action, sent, trigger,
-                    );
-                }
-            }
-        }
-    }
-
     proof fn rectify_handling_records_trigger(self, at: nat, sent_at: nat)
         requires self.is_valid(), self.handles_rectify_send(at, sent_at),
         ensures
@@ -239,24 +208,6 @@ impl SpecExecution {
             let before = self.trace(at).host_states;
             self.trace(at + 1).host_states.index(id).handled_rectify_trigger_effect(
                 &before.index(id), before, packet, sent,
-            );
-        }
-    }
-
-    proof fn rectify_send_handled_at_most_once(self, sent_at: nat, first: nat, second: nat)
-        requires
-            self.is_valid(),
-            self.handles_rectify_send(first, sent_at), self.handles_rectify_send(second, sent_at),
-        ensures first == second,
-    {
-        if first != second {
-            let earlier = if first < second { first } else { second };
-            let later = if first < second { second } else { first };
-            self.rectify_handling_records_trigger(earlier, sent_at);
-            self.rectify_handling_records_trigger(later, sent_at);
-            let packet = (self.actions)(sent_at).sent_packet().unwrap();
-            self.handled_trigger_stays_recorded(
-                packet.endpoints().1, packet.rectify_trigger().unwrap(), earlier + 1, later,
             );
         }
     }
@@ -320,64 +271,17 @@ impl SpecExecution {
         }
     }
 
-    /// Induct over the finite prefix of send edges. For each trigger handled by
-    /// a surviving host, extend the cutoff past a later stabilization start at that host.
-    proof fn pre_stability_rectifications_drain(
-        self, stable_from: nat, before: nat,
-    ) -> (drained_by: nat)
+    /// Old notifications can only start rectification in the first window.
+    /// The second window retires any such work, as witnessed by a fresh start.
+    pub(super) proof fn bounded_live_rectify_installations(self, window: MaintenanceWindow)
         requires
-            self.is_valid(), self.membership_stable_from(stable_from), self.stabilizes_infinitely_often(),
-        ensures
-            stable_from <= drained_by,
-            forall |handled_at: nat, sent_at: nat| sent_at < before
-                && #[trigger] self.handles_rectify_send(handled_at, sent_at)
-                && self.trace(stable_from).is_member(self.rectify_handling_at(handled_at).unwrap().0)
-                ==> exists |start: nat| handled_at < start < drained_by
-                    && #[trigger] self.starts_stabilization(self.rectify_handling_at(handled_at).unwrap().0, start),
-        decreases before,
+            self.is_valid(), self.membership_stable_from(window.stable_from),
+            self.bounded_starts(window), self.old_notifications_expire(window),
+            window.gap > 0, window.stable_from + 2 * window.gap <= window.end,
+        ensures self.live_rectify_installations_from(window.stable_from + 2 * window.gap),
     {
-        if before == 0 {
-            return stable_from;
-        }
-        let last_send = (before - 1) as nat;
-        let previous = self.pre_stability_rectifications_drain(stable_from, last_send);
-        let relevant = |at: nat| self.handles_rectify_send(at, last_send)
-            && self.trace(stable_from).is_member(self.rectify_handling_at(at).unwrap().0);
-        let drained_by = if exists |at: nat| #[trigger] relevant(at) {
-            let handled_at = choose |at: nat| #[trigger] relevant(at);
-            let recipient = self.rectify_handling_at(handled_at).unwrap().0;
-            let from = if handled_at < stable_from { stable_from } else { handled_at + 1 };
-            self.same_membership_at(stable_from, stable_from, from);
-            let start = self.stabilization_at_or_after(stable_from, from, recipient);
-            assert forall |at: nat| #[trigger] self.handles_rectify_send(at, last_send) implies at == handled_at by {
-                self.rectify_send_handled_at_most_once(last_send, handled_at, at);
-            }
-            assert(exists |s: nat| handled_at < s <= start && #[trigger] self.starts_stabilization(recipient, s));
-            if previous <= start { start + 1 } else { previous }
-        } else {
-            previous
-        };
-        assert forall |at: nat, sent_at: nat| sent_at < before && #[trigger] self.handles_rectify_send(at, sent_at)
-            && self.trace(stable_from).is_member(self.rectify_handling_at(at).unwrap().0)
-            implies (exists |start: nat| at < start < drained_by
-                && #[trigger] self.starts_stabilization(self.rectify_handling_at(at).unwrap().0, start)) by {
-            if sent_at == last_send {
-                assert(relevant(at));
-            }
-        }
-        drained_by
-    }
-
-    /// Once old notifications drain, every rectify assignment installs a live member.
-    pub(super) proof fn eventually_rectify_installs_live_predecessors(self, stable_from: nat) -> (from: nat)
-        requires
-            self.is_valid(), self.membership_stable_from(stable_from), self.stabilizes_infinitely_often(),
-        ensures
-            stable_from <= from,
-            forall |at: nat| from <= at && #[trigger] self.rectify_installation_at(at).is_some()
-                ==> self.trace(at + 1).is_member(self.rectify_installation_at(at).unwrap()),
-    {
-        let from = self.pre_stability_rectifications_drain(stable_from, stable_from);
+        let stable_from = window.stable_from;
+        let from = stable_from + 2 * window.gap;
         assert forall |at: nat| from <= at && #[trigger] self.rectify_installation_at(at).is_some()
             implies self.trace(at + 1).is_member(self.rectify_installation_at(at).unwrap()) by {
             let candidate = self.rectify_installation_at(at).unwrap();
@@ -397,27 +301,37 @@ impl SpecExecution {
             let (handled_at, sent_at) = self.pending_rectify_candidate_origin(id, at, candidate);
             assert(self.handles_rectify_send(handled_at, sent_at));
             assert(self.rectify_handling_at(handled_at) == Some((id, candidate, sent_at)));
-            if sent_at < stable_from {
+            if sent_at < stable_from && self.trace(stable_from).is_member(candidate) {
+                self.same_membership_at(stable_from, stable_from, at + 1);
+            } else if sent_at < stable_from {
+                if let SystemAction::Host { action: HostAction::HandlePacket { packet },
+                    received_from: Some(origin), .. } = (self.actions)(handled_at)
+                {
+                    assert(origin == sent_at && packet.rectify_trigger().unwrap().0 == candidate);
+                }
+                assert(self.handled_notification_from_departed_host(stable_from, handled_at) == Some((id, sent_at)));
                 assert(self.trace(at).is_member(id));
                 assert(self.trace(stable_from).is_member(id));
-                assert(exists |start: nat| handled_at < start < from && #[trigger] self.starts_stabilization(id, start));
-                let start = choose |start: nat| handled_at < start < from
-                    && #[trigger] self.starts_stabilization(id, start);
+                assert(handled_at < stable_from + window.gap);
+                let ready = stable_from + window.gap;
+                self.same_membership_at(stable_from, stable_from, ready);
+                let start = self.stabilization_at_or_after(window, ready, id);
+                assert(handled_at < start < from);
                 self.stabilization_starts_request(id, start);
                 assert(self.trace(start).host_states.index(id).pending_rectify_candidate() == Some(candidate));
                 assert(false);
-            }
-            self.rectify_handling_records_trigger(handled_at, sent_at);
-            assert(self.valid_step_at(sent_at));
-            if let SystemAction::Host { id: sender, action, sent: Some(packet), .. } = (self.actions)(sent_at) {
-                let before_send = self.trace(sent_at).host_states;
-                self.trace(sent_at + 1).host_states.index(sender).sent_rectify_trigger_uses_allocated_id(
-                    &before_send.index(sender), before_send, action, packet,
-                );
-                self.same_membership_at(stable_from, sent_at, at + 1);
+            } else {
+                self.rectify_handling_records_trigger(handled_at, sent_at);
+                assert(self.valid_step_at(sent_at));
+                if let SystemAction::Host { id: sender, action, sent: Some(packet), .. } = (self.actions)(sent_at) {
+                    let before_send = self.trace(sent_at).host_states;
+                    self.trace(sent_at + 1).host_states.index(sender).sent_rectify_trigger_uses_allocated_id(
+                        &before_send.index(sender), before_send, action, packet,
+                    );
+                    self.same_membership_at(stable_from, sent_at, at + 1);
+                }
             }
         }
-        from
     }
 }
 

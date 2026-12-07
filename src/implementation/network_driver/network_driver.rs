@@ -219,34 +219,16 @@ impl NetworkDriver {
         ensures
             execution == self.execution().protocol_view(),
             execution.is_valid(),
-            forall |t: nat| {
+            forall |t: nat| ({
                 let state = #[trigger] execution.trace(t);
-                &&& state == self.state_at(t).unwrap().refine()
-                &&& state.invariant()
-                &&& state.no_duplicates()
-                &&& state.ordered_successor_lists()
-                &&& state.at_least_one_ring()
-                &&& state.at_most_one_ring()
-                &&& state.ordered_ring()
-                &&& state.connected_appendages()
-            },
+                state == self.state_at(t).unwrap().refine() && state.has_ring_safety()
+            }),
     {
         let driver_execution = self.refine();
         let execution = driver_execution.protocol_view();
         execution.establish_preservation_without_joins();
-        assert forall |t: nat| {
-            let state = #[trigger] execution.trace(t);
-            &&& state.invariant()
-            &&& state.no_duplicates()
-            &&& state.ordered_successor_lists()
-            &&& state.at_least_one_ring()
-            &&& state.at_most_one_ring()
-            &&& state.ordered_ring()
-            &&& state.connected_appendages()
-        } by {
-            execution.invariant_holds_at(t);
-            execution.trace(t).invariant_implies_successor_list_properties();
-            execution.trace(t).invariant_implies_ring_properties();
+        assert forall |t: nat| (#[trigger] execution.trace(t)).has_ring_safety() by {
+            execution.ring_safety_holds_at(t);
         };
         execution
     }

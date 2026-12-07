@@ -232,3 +232,143 @@ fn driver_accepts_a_matching_reply_with_a_delayed_snapshot() {
     ));
     assert_eq!(driver.hosts[&10].successors.map(|id| id.value), [20, 30, 40]);
 }
+
+fn stabilize_and_drain(driver: &mut LocalDriver, member: HostID) {
+    let mut outcome = driver.step(member, Event::Stabilize).unwrap();
+    assert!(matches!(outcome, Outcome::Applied { sent_index: Some(_) }));
+    for _ in 0..16 {
+        let Outcome::Applied { sent_index: Some(sent_index) } = outcome else {
+            assert!(matches!(outcome, Outcome::Applied { sent_index: None }));
+            return;
+        };
+        let packet = driver.history[sent_index];
+        outcome = if driver.hosts[&packet.dst.value].is_live {
+            driver.step(packet.dst, Event::Deliver { sent_index }).unwrap()
+        } else {
+            let request_id = match packet.msg {
+                Message::StabilizeFromSuccessorReq { request_id }
+                | Message::StabilizeFromPredecessorReq { request_id }
+                | Message::RectifyRequest { request_id, .. } => request_id,
+                _ => panic!("expected a query to the departed peer"),
+            };
+            driver.step(packet.src, Event::Timeout { request_id }).unwrap()
+        };
+    }
+    panic!("maintenance exceeded the test scheduler's 16-call budget");
+}
+
+fn assert_ideal_ring(driver: &LocalDriver, ordered_members: &[u64]) {
+    assert_eq!(driver.hosts.values().filter(|host| host.is_live).count(), ordered_members.len());
+    for (i, id) in ordered_members.iter().enumerate() {
+        let count = ordered_members.len();
+        let host = &driver.hosts[id];
+        assert!(host.is_live);
+        assert_eq!(host.predecessor.value, ordered_members[(i + count - 1) % count]);
+        assert_eq!(
+            host.successors.map(|successor| successor.value),
+            [1, 2, 3].map(|offset| ordered_members[(i + offset) % count]),
+        );
+    }
+}
+
+#[test]
+fn bounded_service_repairs_the_ring_after_join_and_failure() {
+    let mut driver = LocalDriver::bootstrap();
+    let [contact, joining, departing] = [0, 5, 10].map(HostID::new);
+    driver.step(joining, Event::Register).unwrap();
+    assert!(matches!(
+        driver.step(joining, Event::Join { contact }).unwrap(),
+        Outcome::Applied { sent_index: None }
+    ));
+
+    let joined = [0, 5, 10, 20, 30];
+    for _ in 0..3 {
+        for member in joined.map(HostID::new) {
+            stabilize_and_drain(&mut driver, member);
+        }
+    }
+    assert_ideal_ring(&driver, &joined);
+    assert!(matches!(
+        driver.step(departing, Event::Fail).unwrap(),
+        Outcome::Applied { sent_index: None }
+    ));
+    assert!(!driver.hosts[&10].is_live);
+    assert_eq!(driver.hosts[&5].successors[0].value, 10);
+    assert_eq!(driver.hosts[&20].predecessor.value, 10);
+
+    let remaining = [0, 5, 20, 30];
+    for _ in 0..3 {
+        for member in remaining.map(HostID::new) {
+            stabilize_and_drain(&mut driver, member);
+        }
+    }
+    assert_ideal_ring(&driver, &remaining);
+}
+
+#[test]
+fn equal_call_rates_can_leave_a_requested_packet_unserved() {
+    let mut driver = LocalDriver::bootstrap();
+    let members = [0, 10, 20, 30].map(HostID::new);
+    for member in members {
+        assert!(matches!(
+            driver.step(member, Event::Stabilize).unwrap(),
+            Outcome::Applied { sent_index: Some(_) }
+        ));
+    }
+    for _ in 0..10 {
+        for member in members {
+            assert!(matches!(driver.step(member, Event::Stabilize).unwrap(), Outcome::Ignored));
+            assert!(matches!(
+                driver.step(member, Event::Timeout { request_id: 0 }).unwrap(),
+                Outcome::Ignored
+            ));
+        }
+    }
+    assert_eq!(driver.history.len(), members.len());
+    assert!(driver.hosts.values().all(|host| host.pending_request.is_some()));
+}
+
+#[test]
+fn late_first_notification_from_departed_sender_can_break_an_ideal_ring() {
+    let mut driver = LocalDriver::bootstrap();
+    let [contact, departing, recipient] = [0, 5, 10].map(HostID::new);
+    driver.step(departing, Event::Register).unwrap();
+    assert!(matches!(
+        driver.step(departing, Event::Join { contact }).unwrap(),
+        Outcome::Applied { sent_index: None }
+    ));
+    for (index, (id, event)) in [
+        (departing, Event::Stabilize),
+        (recipient, Event::Deliver { sent_index: 0 }),
+        (departing, Event::Deliver { sent_index: 1 }),
+    ].into_iter().enumerate() {
+        assert!(matches!(
+            driver.step(id, event).unwrap(),
+            Outcome::Applied { sent_index: Some(sent) } if sent == index
+        ));
+    }
+    let old_notify = 2;
+    assert!(matches!(driver.history[old_notify].msg, Message::RectifyTrigger { .. }));
+    assert!(matches!(
+        driver.step(departing, Event::Fail).unwrap(),
+        Outcome::Applied { sent_index: None }
+    ));
+
+    let remaining = [0, 10, 20, 30];
+    for _ in 0..10 {
+        for member in remaining.map(HostID::new) {
+            stabilize_and_drain(&mut driver, member);
+        }
+    }
+    assert_ideal_ring(&driver, &remaining);
+
+    let first = driver.history.len();
+    for (id, sent_index) in [(recipient, old_notify), (contact, first), (recipient, first + 1)] {
+        assert!(matches!(
+            driver.step(id, Event::Deliver { sent_index }).unwrap(),
+            Outcome::Applied { .. }
+        ));
+    }
+    assert_eq!(driver.hosts[&10].predecessor.value, departing.value);
+    assert!(!driver.hosts[&departing.value].is_live);
+}
