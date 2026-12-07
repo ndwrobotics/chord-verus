@@ -8,6 +8,17 @@ use vstd::{prelude::*, set_lib::lemma_len_subset};
 verus! {
 
 impl SpecState {
+    /// Zave's invariant and the six safety properties it implies.
+    pub(crate) open spec fn has_ring_safety(self) -> bool {
+        &&& self.invariant()
+        &&& self.no_duplicates()
+        &&& self.ordered_successor_lists()
+        &&& self.at_least_one_ring()
+        &&& self.at_most_one_ring()
+        &&& self.ordered_ring()
+        &&& self.connected_appendages()
+    }
+
     spec fn live_host_well_formed(self, id: HostID) -> bool {
         let host = self.host_states.index(id);
         let successors = host.successors();
@@ -512,6 +523,15 @@ impl SpecExecution {
             }
         }
         self.trace(t).well_formed_hosts_have_fixed_successor_lengths();
+    }
+
+    pub(crate) proof fn ring_safety_holds_at(self, t: nat)
+        requires self.is_valid(), self.invariant_preservation_assumptions(),
+        ensures self.trace(t).has_ring_safety(),
+    {
+        self.invariant_holds_at(t);
+        self.trace(t).invariant_implies_successor_list_properties();
+        self.trace(t).invariant_implies_ring_properties();
     }
 }
 

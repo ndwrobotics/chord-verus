@@ -13,6 +13,42 @@ pub(crate) ghost struct MaintenanceWindow {
 }
 
 impl SpecExecution {
+    /// The recipient of a send whose endpoints are live in the post-send state.
+    pub(crate) open spec fn live_send_recipient(self, sent: nat) -> Option<HostID> {
+        match (self.actions)(sent).sent_packet() {
+            Some(packet) if self.trace(sent + 1).is_member(packet.endpoints().0)
+                && self.trace(sent + 1).is_member(packet.endpoints().1) => Some(packet.endpoints().1),
+            _ => None,
+        }
+    }
+
+    /// A live host has a pending request to a peer outside the live set.
+    pub(crate) open spec fn has_request_to_dead_peer(self, id: HostID, at: nat) -> bool {
+        let state = self.trace(at);
+        state.is_member(id) && (state.host_states.index(id).pending_request matches Some((peer, _))
+            && !state.is_member(peer))
+    }
+
+    /// The live requester no longer has the request that was pending at `from`.
+    pub(crate) open spec fn request_retired(self, id: HostID, from: nat, at: nat) -> bool {
+        self.trace(at).is_member(id) && self.trace(at).host_states.index(id).pending_request
+            != self.trace(from).host_states.index(id).pending_request
+    }
+
+    /// The recipient and send edge of a handled notification whose sender is
+    /// absent at `stable_from`.
+    pub(crate) open spec fn handled_notification_from_departed_host(
+        self, stable_from: nat, at: nat,
+    ) -> Option<(HostID, nat)> {
+        match (self.actions)(at) {
+            SystemAction::Host {
+                id, action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
+            } if packet.rectify_trigger().is_some()
+                && !self.trace(stable_from).is_member(packet.rectify_trigger().unwrap().0) => Some((id, origin)),
+            _ => None,
+        }
+    }
+
     /// Windows are half-open in edges. State `end` is observable.
     pub(crate) open spec fn bounded_starts(self, window: MaintenanceWindow) -> bool {
         forall |id: HostID, from: nat| window.stable_from <= from
@@ -23,9 +59,7 @@ impl SpecExecution {
 
     pub(crate) open spec fn bounded_dispatch(self, window: MaintenanceWindow) -> bool {
         forall |sent: nat| window.stable_from <= sent && sent + 1 + window.gap <= window.end
-            && (#[trigger] (self.actions)(sent).sent_packet() matches Some(packet)
-                && self.trace(sent + 1).is_member(packet.endpoints().0)
-                && self.trace(sent + 1).is_member(packet.endpoints().1))
+            && (#[trigger] self.live_send_recipient(sent)).is_some()
             ==> exists |at: nat| sent < at < sent + 1 + window.gap
                 && #[trigger] self.dispatches_send(at, sent)
     }
@@ -34,25 +68,16 @@ impl SpecExecution {
     /// matching reply may retire an old request before its timer fires.
     pub(crate) open spec fn bounded_dead_requests(self, window: MaintenanceWindow) -> bool {
         forall |id: HostID, from: nat| window.stable_from <= from && from + window.gap <= window.end
-            && #[trigger] self.trace(from).is_member(id)
-            && (self.trace(from).host_states.index(id).pending_request matches Some((peer, _))
-                && !self.trace(from).is_member(peer))
-            ==> exists |at: nat| from < at <= from + window.gap && self.trace(at).is_member(id)
-                && #[trigger] self.trace(at).host_states.index(id).pending_request
-                    != self.trace(from).host_states.index(id).pending_request
+            && #[trigger] self.has_request_to_dead_peer(id, from)
+            ==> exists |at: nat| from < at <= from + window.gap && #[trigger] self.request_retired(id, from, at)
     }
 
     /// Old notifications from departed senders can no longer start rectification
     /// once the first window has elapsed. Duplicate discards remain permitted.
     pub(crate) open spec fn old_notifications_expire(self, window: MaintenanceWindow) -> bool {
-        forall |at: nat| match #[trigger] (self.actions)(at) {
-            SystemAction::Host {
-                action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
-            } => window.stable_from + window.gap <= at && packet.rectify_trigger().is_some()
-                && !self.trace(window.stable_from).is_member(packet.rectify_trigger().unwrap().0)
-                ==> window.stable_from <= origin,
-            _ => true,
-        }
+        forall |at: nat| window.stable_from + window.gap <= at
+            && (#[trigger] self.handled_notification_from_departed_host(window.stable_from, at)).is_some()
+            ==> window.stable_from <= self.handled_notification_from_departed_host(window.stable_from, at).unwrap().1
     }
 
     pub(crate) open spec fn bounded_maintenance(self, window: MaintenanceWindow) -> bool {

@@ -123,6 +123,7 @@ impl SpecExecution {
                 id, action: HostAction::HandlePacket { packet: received }, received_from: Some(origin), ..
             } && origin == sent_at && received == packet && id == packet.endpoints().1,
     {
+        assert(self.live_send_recipient(sent_at) == Some(packet.endpoints().1));
         let at = choose |at: nat| sent_at < at < sent_at + 1 + window.gap && #[trigger] self.dispatches_send(at, sent_at);
         assert(self.valid_step_at(at));
         let (id, action, sent) = match (self.actions)(at) {
@@ -308,6 +309,7 @@ impl SpecExecution {
                 {
                     assert(origin == sent_at && packet.rectify_trigger().unwrap().0 == candidate);
                 }
+                assert(self.handled_notification_from_departed_host(stable_from, handled_at) == Some((id, sent_at)));
                 assert(self.trace(at).is_member(id));
                 assert(self.trace(stable_from).is_member(id));
                 assert(handled_at < stable_from + window.gap);

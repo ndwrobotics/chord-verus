@@ -2,11 +2,10 @@
 
 use super::LocalDriver;
 use crate::{
-    hosts::HostAction,
     ring::HostID,
     system::{
         convergence::{protocol_convergence, stabilization_steps, MaintenanceWindow},
-        SpecExecution, SystemAction,
+        SpecExecution,
     },
 };
 use vstd::prelude::*;
@@ -89,37 +88,26 @@ impl LocalDriver {
     pub(crate) closed spec fn local_dispatch(&self, timing: LocalTiming) -> bool {
         let execution = self.padded_protocol();
         forall |sent: nat, until: nat|
-            #![trigger self.host_budget_elapsed(timing, (execution.actions)(sent).sent_packet().unwrap().endpoints().1, sent + 1, until)]
             timing.stable_from <= sent && sent + 1 <= until <= self.actions().len()
-            && ((execution.actions)(sent).sent_packet() matches Some(packet)
-                && execution.trace(sent + 1).is_member(packet.endpoints().0)
-                && execution.trace(sent + 1).is_member(packet.endpoints().1)
-                && self.host_budget_elapsed(timing, packet.endpoints().1, sent + 1, until))
+            && execution.live_send_recipient(sent).is_some()
+            && #[trigger] self.host_budget_elapsed(timing, execution.live_send_recipient(sent).unwrap(), sent + 1, until)
             ==> exists |at: nat| sent < at < until && #[trigger] execution.dispatches_send(at, sent)
     }
 
     pub(crate) closed spec fn local_dead_requests(&self, timing: LocalTiming) -> bool {
         let execution = self.padded_protocol();
         forall |id: HostID, from: nat, until: nat| timing.stable_from <= from <= until <= self.actions().len()
-            && #[trigger] self.host_budget_elapsed(timing, id, from, until) && execution.trace(from).is_member(id)
-            && (execution.trace(from).host_states.index(id).pending_request matches Some((peer, _))
-                && !execution.trace(from).is_member(peer))
-            ==> exists |at: nat| from < at <= until && execution.trace(at).is_member(id)
-                && #[trigger] execution.trace(at).host_states.index(id).pending_request
-                    != execution.trace(from).host_states.index(id).pending_request
+            && #[trigger] self.host_budget_elapsed(timing, id, from, until)
+            && execution.has_request_to_dead_peer(id, from)
+            ==> exists |at: nat| from < at <= until && #[trigger] execution.request_retired(id, from, at)
     }
 
     pub(crate) closed spec fn local_notification_expiry(&self, timing: LocalTiming) -> bool {
         let execution = self.padded_protocol();
-        forall |at: nat| match #[trigger] (execution.actions)(at) {
-            SystemAction::Host {
-                id, action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
-            } => timing.stable_from <= at < self.actions().len()
-                && packet.rectify_trigger().is_some()
-                && !execution.trace(timing.stable_from).is_member(packet.rectify_trigger().unwrap().0)
-                && self.host_budget_elapsed(timing, id, timing.stable_from, at)
-                ==> timing.stable_from <= origin,
-            _ => true,
+        forall |at: nat| match #[trigger] execution.handled_notification_from_departed_host(timing.stable_from, at) {
+            Some((id, origin)) => timing.stable_from <= at < self.actions().len()
+                && self.host_budget_elapsed(timing, id, timing.stable_from, at) ==> timing.stable_from <= origin,
+            None => true,
         }
     }
 
@@ -184,51 +172,36 @@ impl LocalDriver {
         };
         assert(execution.bounded_dispatch(window)) by {
             assert forall |sent: nat| window.stable_from <= sent && sent + 1 + window.gap <= window.end
-                && (#[trigger] (execution.actions)(sent).sent_packet() matches Some(packet)
-                    && execution.trace(sent + 1).is_member(packet.endpoints().0)
-                    && execution.trace(sent + 1).is_member(packet.endpoints().1))
+                && (#[trigger] execution.live_send_recipient(sent)).is_some()
                 implies (exists |at: nat| sent < at < sent + 1 + window.gap
                     && #[trigger] execution.dispatches_send(at, sent)) by {
-                let packet = (execution.actions)(sent).sent_packet().unwrap();
-                self.scheduled_host_advances(timing, packet.endpoints().1, sent + 1, timing.host_steps);
-                assert(self.host_budget_elapsed(timing, packet.endpoints().1, sent + 1, sent + 1 + window.gap));
+                let recipient = execution.live_send_recipient(sent).unwrap();
+                self.scheduled_host_advances(timing, recipient, sent + 1, timing.host_steps);
+                assert(self.host_budget_elapsed(timing, recipient, sent + 1, sent + 1 + window.gap));
             };
         };
         assert(execution.bounded_dead_requests(window)) by {
             assert forall |id: HostID, from: nat| window.stable_from <= from && from + window.gap <= window.end
-                && #[trigger] execution.trace(from).is_member(id)
-                && (execution.trace(from).host_states.index(id).pending_request matches Some((peer, _))
-                    && !execution.trace(from).is_member(peer))
-                implies (exists |at: nat| from < at <= from + window.gap && execution.trace(at).is_member(id)
-                    && #[trigger] execution.trace(at).host_states.index(id).pending_request
-                        != execution.trace(from).host_states.index(id).pending_request) by {
+                && #[trigger] execution.has_request_to_dead_peer(id, from)
+                implies (exists |at: nat| from < at <= from + window.gap
+                    && #[trigger] execution.request_retired(id, from, at)) by {
                 self.scheduled_host_advances(timing, id, from, timing.host_steps);
                 assert(self.host_budget_elapsed(timing, id, from, from + window.gap));
             };
         };
         assert(execution.old_notifications_expire(window)) by {
-            assert forall |at: nat| match #[trigger] (execution.actions)(at) {
-                SystemAction::Host {
-                    action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
-                } => window.stable_from + window.gap <= at && packet.rectify_trigger().is_some()
-                    && !execution.trace(window.stable_from).is_member(packet.rectify_trigger().unwrap().0)
-                    ==> window.stable_from <= origin,
-                _ => true,
-            } by {
-                if let SystemAction::Host {
-                    id, action: HostAction::HandlePacket { packet }, received_from: Some(_), ..
-                } = (execution.actions)(at) {
-                    if window.stable_from + window.gap <= at && packet.rectify_trigger().is_some() {
-                        assert(at < window.end);
-                        assert(self.execution().conforms_at(at));
-                        assert(execution.trace(at).is_member(id));
-                        execution.same_membership_at(window.stable_from, window.stable_from, at);
-                        assert(execution.trace(window.stable_from).is_member(id));
-                        self.scheduled_host_advances(timing, id, window.stable_from, timing.host_steps);
-                        self.host_clock_growth(id, window.stable_from + window.gap, at);
-                        assert(self.host_budget_elapsed(timing, id, window.stable_from, at));
-                    }
-                }
+            assert forall |at: nat| window.stable_from + window.gap <= at
+                && (#[trigger] execution.handled_notification_from_departed_host(window.stable_from, at)).is_some()
+                implies window.stable_from
+                    <= execution.handled_notification_from_departed_host(window.stable_from, at).unwrap().1 by {
+                let (recipient, _) = execution.handled_notification_from_departed_host(window.stable_from, at).unwrap();
+                assert(at < window.end);
+                assert(self.execution().conforms_at(at));
+                assert(execution.trace(at).is_member(recipient));
+                execution.same_membership_at(window.stable_from, window.stable_from, at);
+                self.scheduled_host_advances(timing, recipient, window.stable_from, timing.host_steps);
+                self.host_clock_growth(recipient, window.stable_from + window.gap, at);
+                assert(self.host_budget_elapsed(timing, recipient, window.stable_from, at));
             };
         };
     }

@@ -96,26 +96,35 @@ impl LocalDriver {
                 .list_changing_reply_is_current(prefix.trace(t), #[trigger] (prefix.actions)(t)))
     }
 
-    /// The bootstrap and each recorded call refine Chord. On a trace with
-    /// current list-changing replies and preserved joins, every recorded
-    /// snapshot satisfies Zave's invariant and its six corollaries.
+    /// Every recorded snapshot satisfies Zave's invariant and its six corollaries
+    /// if joins preserve the invariant and list-changing replies are current.
     pub(crate) proof fn refine_with_invariant(&self) -> (execution: SpecExecution)
         requires
             self.valid_trace(), self.execution().starts_from_bootstrap(), self.trace_preserves_ring(),
         ensures
             execution == self.padded_protocol(),
             execution.is_valid(), execution.invariant_preservation_assumptions(),
-            forall |t: nat| t <= self.actions().len() ==> {
+            forall |t: nat| t <= self.actions().len() ==> ({
                 let state = #[trigger] execution.trace(t);
-                &&& state == self.snapshots()[t as int].model()
-                &&& state.invariant()
-                &&& state.no_duplicates()
-                &&& state.ordered_successor_lists()
-                &&& state.at_least_one_ring()
-                &&& state.at_most_one_ring()
-                &&& state.ordered_ring()
-                &&& state.connected_appendages()
-            },
+                state == self.snapshots()[t as int].model() && state.has_ring_safety()
+            }),
+    {
+        let execution = self.refine_padded_trace();
+        self.padded_trace_preserves_ring(execution);
+        let end = self.actions().len();
+        assert forall |t: nat| t <= end implies ({
+            let state = #[trigger] execution.trace(t);
+            state == self.snapshots()[t as int].model() && state.has_ring_safety()
+        }) by {
+            execution.ring_safety_holds_at(t);
+        };
+        execution
+    }
+
+    /// The finite projection is still a valid execution after padding with stutters.
+    proof fn refine_padded_trace(&self) -> (execution: SpecExecution)
+        requires self.valid_trace(), self.execution().starts_from_bootstrap(),
+        ensures execution == self.padded_protocol(), execution.is_valid(),
     {
         self.refine_trace();
         let prefix = self.execution().protocol_view();
@@ -134,6 +143,19 @@ impl LocalDriver {
                 self.model().label_stutter();
             }
         };
+        execution
+    }
+
+    /// Padding adds no joins or list-changing replies.
+    proof fn padded_trace_preserves_ring(&self, execution: SpecExecution)
+        requires
+            self.valid_trace(), self.trace_preserves_ring(),
+            execution == self.padded_protocol(), execution.is_valid(),
+        ensures execution.invariant_preservation_assumptions(),
+    {
+        let prefix = self.execution().protocol_view();
+        let end = self.actions().len();
+        assert(execution.trace(end) == self.model());
         assert(execution.list_changing_replies_are_current()) by {
             assert forall |t: nat| execution.trace(t + 1).list_changing_reply_is_current(
                 execution.trace(t), #[trigger] (execution.actions)(t),
@@ -155,22 +177,6 @@ impl LocalDriver {
             }
         };
         execution.establish_preservation();
-        assert forall |t: nat| t <= end implies ({
-            let state = #[trigger] execution.trace(t);
-            &&& state == self.snapshots()[t as int].model()
-            &&& state.invariant()
-            &&& state.no_duplicates()
-            &&& state.ordered_successor_lists()
-            &&& state.at_least_one_ring()
-            &&& state.at_most_one_ring()
-            &&& state.ordered_ring()
-            &&& state.connected_appendages()
-        }) by {
-            execution.invariant_holds_at(t);
-            execution.trace(t).invariant_implies_successor_list_properties();
-            execution.trace(t).invariant_implies_ring_properties();
-        };
-        execution
     }
 
     pub(crate) open spec fn valid_provenance(&self) -> bool {

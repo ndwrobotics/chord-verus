@@ -355,8 +355,9 @@ impl SpecExecution {
             assert(request matches Some((peer, _)) && peer == query.0) by {
                 reveal(HostState::pending_successor_request);
             };
-            let at = choose |at: nat| start + 1 < at <= start + 1 + window.gap && self.trace(at).is_member(id)
-                && #[trigger] self.trace(at).host_states.index(id).pending_request != request;
+            assert(self.has_request_to_dead_peer(id, start + 1));
+            let at = choose |at: nat| start + 1 < at <= start + 1 + window.gap
+                && #[trigger] self.request_retired(id, start + 1, at);
             assert(self.trace(at).host_states.index(id).pending_successor_request() != Some(query)) by {
                 reveal(HostState::pending_successor_request);
             };
