@@ -111,6 +111,12 @@ impl SpecExecution {
         forall |t: nat| start <= t ==> #[trigger] self.trace(t).is_ideal()
     }
 
+    pub(crate) proof fn ideal_at(self, at: nat, start: nat)
+        requires self.ideal_from(start), start <= at,
+        ensures self.trace(at).is_ideal(),
+    {
+    }
+
     /// The execution reaches an ideal state and stays ideal thereafter.
     pub closed spec fn eventually_ideal(self) -> bool {
         exists |t: nat| #[trigger] self.ideal_from(t)
@@ -146,7 +152,7 @@ impl SpecExecution {
         }
     }
 
-    proof fn same_membership_at(self, stable_from: nat, from: nat, to: nat)
+    pub(crate) proof fn same_membership_at(self, stable_from: nat, from: nat, to: nat)
         requires self.membership_stable_from(stable_from), stable_from <= from <= to,
         ensures forall |id: HostID| #[trigger] self.trace(to).is_member(id) == self.trace(from).is_member(id),
         decreases to - from,
@@ -349,7 +355,7 @@ impl SpecExecution {
             assert(request matches Some((peer, _)) && peer == query.0) by {
                 reveal(HostState::pending_successor_request);
             };
-            let at = choose |at: nat| start + 1 < at <= start + 1 + window.gap
+            let at = choose |at: nat| start + 1 < at <= start + 1 + window.gap && self.trace(at).is_member(id)
                 && #[trigger] self.trace(at).host_states.index(id).pending_request != request;
             assert(self.trace(at).host_states.index(id).pending_successor_request() != Some(query)) by {
                 reveal(HostState::pending_successor_request);

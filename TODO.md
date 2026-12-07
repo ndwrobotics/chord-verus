@@ -25,7 +25,7 @@
   first. Check that this rule preserves at-most-once handling and eventual
   liveness of installed predecessors, and prove that the newer notification
   supplies the progress needed for round-two convergence under the existing
-  dispatch fairness predicate.
+  bounded dispatch premise.
   [Host model](src/hosts.rs) · [Rectification proof](src/system/convergence/rectification.rs)
 - [ ] Explore an exactly-once network interface for the protocol model. Prove
   that an implementation transport gives at-most-once dispatch per send and

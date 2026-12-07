@@ -57,11 +57,15 @@ A Verus model of Chord ring maintenance, written in Rust.
   global steps for `N` live nodes and a maintenance budget of `G` global steps. The proof establishes live first successors, correct first
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
-- Verus checks that conforming driver traces refine `SpecExecution` and that
-  the in-memory dispatcher establishes the contract for its recorded finite
-  prefixes from bootstrap. [Driver contract](src/implementation/driver_contract.rs) ·
-  [In-memory driver](src/implementation/local_driver.rs) ·
-  [LocalDriver proofs](src/implementation/local_driver/proofs.rs)
+- Verus checks that each recorded LocalDriver snapshot satisfies Zave's
+  invariant and six corollaries when joins preserve the invariant and
+  list-changing replies are current. It also checks that stable traces with
+  a host maintenance budget of `H` calls and scheduling skew `S` reach
+  ideality within `(8N² + 12) × N × S × H` driver calls. The liveness
+  theorem applies through the end of a recorded run that meets the deadline.
+  [LocalDriver safety](src/implementation/local_driver/proofs.rs) ·
+  [LocalDriver liveness](src/implementation/local_driver/progress.rs) ·
+  [Clock and service assumptions](ASSUMPTIONS.md#localdriver-clocks-and-liveness)
 - Verus checks that each successful TCP loop iteration returns one ghost
   step record, either a host action or a stutter, and retains send-occurrence
   witnesses through its queues.

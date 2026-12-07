@@ -430,6 +430,12 @@ impl SpecExecution {
         )
     }
 
+    /// A remaining proof obligation for the join transition.
+    pub(crate) open spec fn join_preserves_at(self, t: nat) -> bool {
+        self.is_join(t) && self.trace(t).invariant() && self.trace(t).live_hosts_well_formed()
+            ==> self.trace(t + 1).invariant() && self.trace(t + 1).live_hosts_well_formed()
+    }
+
     /// Joins preserve the invariant and well-formedness. Other edges satisfy
     /// the checked non-join transition relation for current replies.
     pub(crate) closed spec fn invariant_preservation_assumptions(self) -> bool {
@@ -437,8 +443,7 @@ impl SpecExecution {
             let before = self.trace(t);
             let after = self.trace(t + 1);
             if #[trigger] self.is_join(t) {
-                before.invariant() && before.live_hosts_well_formed()
-                    ==> after.invariant() && after.live_hosts_well_formed()
+                self.join_preserves_at(t)
             } else {
                 after.next_non_join_with_current_replies(before)
             }
@@ -452,8 +457,19 @@ impl SpecExecution {
             forall |t: nat| !#[trigger] self.is_join(t),
         ensures self.invariant_preservation_assumptions(),
     {
+        assert forall |t: nat| #[trigger] self.join_preserves_at(t) by {};
+        self.establish_preservation();
+    }
+
+    pub(crate) proof fn establish_preservation(self)
+        requires
+            self.is_valid(),
+            self.list_changing_replies_are_current(),
+            forall |t: nat| #[trigger] self.join_preserves_at(t),
+        ensures self.invariant_preservation_assumptions(),
+    {
         assert forall |t: nat| !#[trigger] self.is_join(t)
-            && self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)) by {
+            implies self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)) by {
             assert(self.valid_step_at(t));
             let label = (self.actions)(t);
             let before = self.trace(t);

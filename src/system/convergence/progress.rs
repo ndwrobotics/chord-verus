@@ -37,7 +37,7 @@ impl SpecExecution {
             && #[trigger] self.trace(from).is_member(id)
             && (self.trace(from).host_states.index(id).pending_request matches Some((peer, _))
                 && !self.trace(from).is_member(peer))
-            ==> exists |at: nat| from < at <= from + window.gap
+            ==> exists |at: nat| from < at <= from + window.gap && self.trace(at).is_member(id)
                 && #[trigger] self.trace(at).host_states.index(id).pending_request
                     != self.trace(from).host_states.index(id).pending_request
     }
