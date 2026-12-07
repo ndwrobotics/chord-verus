@@ -80,6 +80,35 @@ A Verus model of Chord ring maintenance, written in Rust.
 
 See [TODO.md](TODO.md) for tracked model gaps.
 
+## What to review by hand
+
+Verus checks the proof bodies throughout `network_driver`, as well as the
+executable entry points and host adapters against their contracts. Human review
+connects those checked contracts and theorems to the intended Chord deployment.
+
+- **Model and theorem statements.** Check what the model accepts as a valid
+  bootstrap, host step, and packet receipt. Check that the host and system
+  refinement maps preserve the state relevant to the claim, and read each
+  theorem's preconditions and conclusion.
+  [Host refinement](src/implementation/refinement.rs) ·
+  [Receipt model](src/implementation/network_driver/local_trace.rs) ·
+  [System model and theorems](src/implementation/network_driver/network_driver.rs)
+- **Trusted runtime boundary.** Review the external socket code and its
+  contracts for TCP, frame encoding and decoding, the clock, and endpoint
+  configuration. Review that the Rust launcher supplies the agreed member table
+  and calls the verified node loop.
+  [Socket code](src/implementation/network_node/socket.rs) ·
+  [Launcher](src/bin/chord-node.rs)
+- **Deployment and theorem premises.** Justify that the real node calls can be
+  represented by one global trace that preserves each node's call order and
+  links every dispatched packet to its actual send occurrence. The invariant
+  theorem additionally requires list-changing stabilization replies to carry
+  the sender's current list while the sender is live. The convergence theorem
+  also requires stable membership and progress for packet dispatch and
+  stabilization. [TCP assumptions](ASSUMPTIONS.md#tcp-deployment) ·
+  [Reply freshness](ASSUMPTIONS.md#non-join-preservation-and-stabilization-replies) ·
+  [Fairness assumptions](ASSUMPTIONS.md#packet-dispatch-and-stabilization-fairness)
+
 ## Run the TCP driver
 
 Run one command in each of four terminals for a local ring.
