@@ -142,7 +142,7 @@ impl HostState {
         self.next_request_id
     }
 
-    pub(crate) closed spec fn pending_successor_request(&self) -> Option<(HostID, nat)> {
+    pub(crate) open spec fn pending_successor_request(&self) -> Option<(HostID, nat)> {
         match self.pending_request {
             Some((peer, Message::StabilizeFromSuccessorReq { request_id })) => Some((peer, request_id)),
             _ => None,

@@ -49,12 +49,12 @@ A Verus model of Chord ring maintenance, written in Rust.
   successor list of a live peer. Preservation for joins and unrestricted
   stabilization replies remains open. [Preservation proof](src/system/preservation.rs) ·
   [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
-- Verus checks that each rectify trigger is handled at most once and that,
-  after membership stabilizes, eventually every predecessor installed by
-  rectification is live. [Rectification proof](src/system/convergence/rectification.rs)
-- Verus checks that a valid, fair execution with stable membership eventually
-  reaches and stays in an ideal state under the documented preservation
-  assumptions. The proof establishes live first successors, correct first
+- Verus checks that rectification installs only live predecessors once
+  pre-stability notifications from departed senders and their pending queries
+  have drained. [Rectification proof](src/system/convergence/rectification.rs)
+- Verus checks that a valid execution with stable membership and bounded
+  maintenance reaches and stays in an ideal state within `(8N² + 12) × G`
+  global steps for `N` live nodes and a maintenance budget of `G` global steps. The proof establishes live first successors, correct first
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
 - Verus checks that conforming driver traces refine `SpecExecution` and that
@@ -104,10 +104,10 @@ connects those checked contracts and theorems to the intended Chord deployment.
   links every dispatched packet to its actual send occurrence. The invariant
   theorem additionally requires list-changing stabilization replies to carry
   the sender's current list while the sender is live. The convergence theorem
-  also requires stable membership and progress for packet dispatch and
-  stabilization. [TCP assumptions](ASSUMPTIONS.md#tcp-deployment) ·
+  also requires stable membership and bounded packet dispatch, stabilization,
+  timeout retirement, and expiry of old notifications from departed senders. [TCP assumptions](ASSUMPTIONS.md#tcp-deployment) ·
   [Reply freshness](ASSUMPTIONS.md#non-join-preservation-and-stabilization-replies) ·
-  [Fairness assumptions](ASSUMPTIONS.md#packet-dispatch-and-stabilization-fairness)
+  [Maintenance assumptions](ASSUMPTIONS.md#bounded-maintenance)
 
 ## Run the TCP driver
 
