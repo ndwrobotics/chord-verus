@@ -74,7 +74,7 @@ pub(in crate::implementation) open spec fn commits_transition(
 impl HostState {
     pub(in crate::implementation) fn new_network_host(members: [HostID; BOOTSTRAP_NODES], index: usize) -> (host: Self)
         requires index < BOOTSTRAP_NODES,
-        ensures bootstrap_host(host.model(), members@, index as nat),
+        ensures bootstrap_host(host.refine(), members@, index as nat),
     {
         let successors: [HostID; R] = [
             members[(index + 1) % BOOTSTRAP_NODES],
@@ -93,10 +93,10 @@ impl HostState {
         -> (observed: (Result<Option<Packet>, CounterExhausted>, Ghost<Option<HostAction>>))
         ensures
             commits_transition(
-                old(self).model(), final(self).model(), observed.0,
-                old(self).model().stabilize_from_successor_req(),
+                old(self).refine(), final(self).refine(), observed.0,
+                old(self).refine().stabilize_from_successor_req(),
             ),
-            records_host_step(old(self).model(), final(self).model(), outgoing(observed.0), observed.1@),
+            records_host_step(old(self).refine(), final(self).refine(), outgoing(observed.0), observed.1@),
             observed.1@ == None || observed.1@ == Some(HostAction::StartStabilize),
     {
         let ghost previous = *self;
@@ -111,7 +111,7 @@ impl HostState {
         proof {
             if let Some(action) = action {
                 assert forall |states: Map<HostID, hosts::HostState>|
-                    #[trigger] self.model().step_with_action(&previous.model(), states, action, model_packet(outgoing(result)))
+                    #[trigger] self.refine().step_with_action(&previous.refine(), states, action, model_packet(outgoing(result)))
                 by {
                     assert(refines_step(applied, previous, states, action));
                 };
@@ -124,16 +124,16 @@ impl HostState {
         -> (observed: (Result<Option<Packet>, CounterExhausted>, Ghost<Option<HostAction>>))
         ensures
             ({
-                let before = old(self).model();
+                let before = old(self).refine();
                 let packet = packet.model();
                 let transition = if discard_reason(before, packet).is_some() {
                     None
                 } else {
                     packet_transition(before, packet)
                 };
-                commits_transition(before, final(self).model(), observed.0, transition)
+                commits_transition(before, final(self).refine(), observed.0, transition)
             }),
-            records_host_step(old(self).model(), final(self).model(), outgoing(observed.0), observed.1@),
+            records_host_step(old(self).refine(), final(self).refine(), outgoing(observed.0), observed.1@),
             observed.1@ matches Some(action) ==> action.received_packet() == Some(packet.model()),
     {
         let ghost previous = *self;
@@ -153,7 +153,7 @@ impl HostState {
         proof {
             if let Some(action) = action {
                 assert forall |states: Map<HostID, hosts::HostState>|
-                    #[trigger] self.model().step_with_action(&previous.model(), states, action, model_packet(outgoing(result)))
+                    #[trigger] self.refine().step_with_action(&previous.refine(), states, action, model_packet(outgoing(result)))
                 by {
                     assert(refines_delivery(observed_delivery, previous, states, packet.model()));
                 };
@@ -165,9 +165,9 @@ impl HostState {
     fn commit_network_step(&mut self, step: EventResult)
         -> (result: Result<Option<Packet>, CounterExhausted>)
         ensures match step {
-            Ok(Some((next, sent))) => final(self).model() == next.model() && result == Ok(sent),
-            Ok(None) => final(self).model() == old(self).model() && result == Ok(None),
-            Err(error) => final(self).model() == old(self).model() && result == Err(error),
+            Ok(Some((next, sent))) => final(self).refine() == next.refine() && result == Ok(sent),
+            Ok(None) => final(self).refine() == old(self).refine() && result == Ok(None),
+            Err(error) => final(self).refine() == old(self).refine() && result == Err(error),
         },
     {
         match step {

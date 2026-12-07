@@ -10,11 +10,11 @@ use self::socket::SocketNode;
 #[cfg(verus_keep_ghost)]
 use super::network_driver::{
     host_steps::{bootstrap_host, outgoing, records_host_step},
-    local_trace::{HostObservation, NodeTrace},
+    local_trace::{model_receive, HostObservation, NodeTrace},
 };
 use super::{
     network_driver::{
-        local_trace::{NodeStep, SendOccurrence, SendWitness},
+        local_trace::{NodeStep, ReceivedPacket, SendOccurrence, SendWitness},
         BOOTSTRAP_NODES,
     },
     HostState, Message, Packet,
@@ -77,7 +77,7 @@ impl NetworkNode {
             self.bootstrap_index() < BOOTSTRAP_NODES,
             self.bootstrap_members()@[0].value < self.bootstrap_members()@[1].value
                 < self.bootstrap_members()@[2].value < self.bootstrap_members()@[3].value,
-            bootstrap_host(self.host_state().model(), self.bootstrap_members()@, self.bootstrap_index()),
+            bootstrap_host(self.host_state().refine(), self.bootstrap_members()@, self.bootstrap_index()),
     {
     }
 
@@ -86,24 +86,24 @@ impl NetworkNode {
         let members = (self.members@)@;
         &&& self.member_index@ < BOOTSTRAP_NODES
         &&& members[0].value < members[1].value < members[2].value < members[3].value
-        &&& self.host.model().id() == members[self.member_index@ as int]
+        &&& self.host.refine().id() == members[self.member_index@ as int]
         &&& forall |i: int| 0 <= i < self.outgoing@.len() ==> {
             let send = #[trigger] self.outgoing@[i];
             send.witness@.identifies(send.frame.packet, send.frame.occurrence@)
-                && send.frame.occurrence@.host == self.host.model().id().value
+                && send.frame.occurrence@.host == self.host.refine().id().value
                 && send.frame.occurrence@.event < self.step_count()
         }
     }
 
     pub closed spec fn has_verified_state(&self) -> bool {
         self.well_formed() && (self.step_count() == 0 ==>
-            bootstrap_host(self.host.model(), (self.members@)@, self.member_index@))
+            bootstrap_host(self.host.refine(), (self.members@)@, self.member_index@))
     }
 
     pub closed spec fn bootstrap_uses(
         &self, local_id: u64, members: [(u64, SocketAddr); BOOTSTRAP_NODES],
     ) -> bool {
-        self.host.model().id().value == local_id
+        self.host.refine().id().value == local_id
             && (self.members@)@.map_values(|id: HostID| id.value).to_set()
                 == members@.map_values(|member: (u64, SocketAddr)| member.0).to_set()
     }
@@ -117,7 +117,7 @@ impl NetworkNode {
             Some(step) =>
                 step.valid()
                     && step.before == previous.host && step.after == self.host
-                    && step.position.host == previous.host.model().id().value
+                    && step.position.host == previous.host.refine().id().value
                     && step.position.event == previous.step_count()
                     && self.step_count() == previous.step_count() + 1,
             None => self.host == previous.host && self.step_count() == previous.step_count(),
@@ -134,7 +134,7 @@ impl NetworkNode {
                 Some(step) =>
                     step.valid()
                         && step.before == previous.host_state() && step.after == self.host_state()
-                        && step.position.host == previous.host_state().model().id().value
+                        && step.position.host == previous.host_state().refine().id().value
                         && step.position.event == previous.step_count()
                         && self.step_count() == previous.step_count() + 1,
                 None => self.host_state() == previous.host_state() && self.step_count() == previous.step_count(),
@@ -348,8 +348,12 @@ impl NetworkNode {
     {
         let ghost before = self.host;
         let (sent, Ghost(action)) = self.host.apply_network_packet(received.packet);
-        let ghost origin = if action.is_some() { Some(received.occurrence@) } else { None };
-        self.record(Ghost(before), sent, Ghost(action), Ghost(origin))
+        let ghost receipt = if action.is_some() {
+            Some(ReceivedPacket { packet: received.packet, from: received.occurrence@ })
+        } else {
+            None
+        };
+        self.record(Ghost(before), sent, Ghost(action), Ghost(receipt))
     }
 
     fn record(
@@ -357,15 +361,15 @@ impl NetworkNode {
         Ghost(before): Ghost<HostState>,
         result: Result<Option<Packet>, super::CounterExhausted>,
         Ghost(action): Ghost<Option<HostAction>>,
-        Ghost(origin): Ghost<Option<SendOccurrence>>,
+        Ghost(received): Ghost<Option<ReceivedPacket>>,
     ) -> (recorded: HandlerAttempt)
         requires
             old(self).well_formed(),
-            before.model().id() == old(self).host.model().id(),
-            records_host_step(before.model(), old(self).host.model(), outgoing(result), action),
+            before.refine().id() == old(self).host.refine().id(),
+            records_host_step(before.refine(), old(self).host.refine(), outgoing(result), action),
             match action {
-                Some(action) => action.received_packet().is_some() == origin.is_some(),
-                None => origin.is_none(),
+                Some(action) => action.received_packet() == model_receive(received),
+                None => received.is_none(),
             },
         ensures
             final(self).has_verified_state(),
@@ -375,18 +379,18 @@ impl NetworkNode {
             final(self).step_count() == old(self).step_count() + 1,
             recorded.1@ matches Some(step) && step.valid() && step.before == before
                 && step.after == final(self).host && step.position.event == old(self).step_count()
-                && step.observation == (HostObservation { action, sent: outgoing(result), received_from: origin }),
+                && step.observation == (HostObservation { action, sent: outgoing(result), received }),
             recorded.0.is_ok() == result.is_ok(),
             recorded.0.is_ok() ==> recorded.0 == Ok(true),
     {
         let ghost position = SendOccurrence {
-            host: self.host.model().id().value, event: self.step_count(),
+            host: self.host.refine().id().value, event: self.step_count(),
         };
         let ghost step = NodeStep {
             position,
             before,
             after: self.host,
-            observation: HostObservation { action, sent: outgoing(result), received_from: origin },
+            observation: HostObservation { action, sent: outgoing(result), received },
         };
         let ghost queued = self.outgoing@;
         self.next_step = Ghost(position.event + 1);
@@ -408,7 +412,7 @@ impl NetworkNode {
             assert forall |i: int| 0 <= i < self.outgoing@.len() implies ({
                 let send = #[trigger] self.outgoing@[i];
                 send.witness@.identifies(send.frame.packet, send.frame.occurrence@)
-                    && send.frame.occurrence@.host == self.host.model().id().value
+                    && send.frame.occurrence@.host == self.host.refine().id().value
                     && send.frame.occurrence@.event < self.step_count()
             }) by {
                 if i < queued.len() {
@@ -437,7 +441,7 @@ impl NetworkNode {
             assert forall |i: int| 0 <= i < self.outgoing@.len() implies ({
                 let send = #[trigger] self.outgoing@[i];
                 send.witness@.identifies(send.frame.packet, send.frame.occurrence@)
-                    && send.frame.occurrence@.host == self.host.model().id().value
+                    && send.frame.occurrence@.host == self.host.refine().id().value
                     && send.frame.occurrence@.event < self.step_count()
             }) by {
                 if i + 1 < queued.len() {

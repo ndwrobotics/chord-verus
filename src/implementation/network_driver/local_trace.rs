@@ -19,10 +19,22 @@ pub(crate) ghost struct SendOccurrence {
     pub event: nat,
 }
 
+pub(crate) ghost struct ReceivedPacket {
+    pub packet: Packet,
+    pub from: SendOccurrence,
+}
+
+pub(crate) open spec fn model_receive(received: Option<ReceivedPacket>) -> Option<crate::hosts::Packet> {
+    match received {
+        Some(received) => Some(received.packet.model()),
+        None => None,
+    }
+}
+
 pub(crate) ghost struct HostObservation {
     pub action: Option<HostAction>,
     pub sent: Option<Packet>,
-    pub received_from: Option<SendOccurrence>,
+    pub received: Option<ReceivedPacket>,
 }
 
 /// The evidence returned by one executable node step.
@@ -36,11 +48,11 @@ pub ghost struct NodeStep {
 impl NodeStep {
     pub(crate) open spec fn valid(self) -> bool {
         let event = self.observation;
-        &&& self.position.host == self.before.model().id().value
-        &&& records_host_step(self.before.model(), self.after.model(), event.sent, event.action)
+        &&& self.position.host == self.before.refine().id().value
+        &&& records_host_step(self.before.refine(), self.after.refine(), event.sent, event.action)
         &&& match event.action {
-            Some(action) => action.received_packet().is_some() == event.received_from.is_some(),
-            None => event.received_from.is_none(),
+            Some(action) => action.received_packet() == model_receive(event.received),
+            None => event.received.is_none(),
         }
     }
 
@@ -95,7 +107,7 @@ impl NodeTrace {
         &&& self.index < BOOTSTRAP_NODES
         &&& self.members@[0].value < self.members@[1].value
             < self.members@[2].value < self.members@[3].value
-        &&& bootstrap_host(self.initial.model(), self.members@, self.index)
+        &&& bootstrap_host(self.initial.refine(), self.members@, self.index)
         &&& forall |i: int| 0 <= i < self.steps.len() ==> #[trigger] self.valid_step(i)
     }
 

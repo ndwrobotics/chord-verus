@@ -280,10 +280,10 @@ impl LocalDriver {
 }
 
 pub(super) proof fn model_hosts_insert(states: Map<u64, HostState>, id: HostID, host: HostState)
-    ensures model_hosts(states.insert(id.value, host)) == model_hosts(states).insert(id, host.model()),
+    ensures model_hosts(states.insert(id.value, host)) == model_hosts(states).insert(id, host.refine()),
 {
     broadcast use Set::lemma_map_by_contains;
-    assert(model_hosts(states.insert(id.value, host)) =~= model_hosts(states).insert(id, host.model()));
+    assert(model_hosts(states.insert(id.value, host)) =~= model_hosts(states).insert(id, host.refine()));
 }
 
 pub(super) open spec fn model_history(history: Seq<Packet>) -> Set<hosts::Packet> {

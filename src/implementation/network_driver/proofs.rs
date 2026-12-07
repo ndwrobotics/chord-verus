@@ -5,7 +5,11 @@ use crate::{
     hosts::Packet,
     implementation::{
         driver_contract::{commits_host_action, records_network_action},
-        network_driver::{host_steps::bootstrap_host, local_trace::NodeStep, BOOTSTRAP_NODES},
+        network_driver::{
+            host_steps::bootstrap_host,
+            local_trace::{NodeStep, SendOccurrence},
+            BOOTSTRAP_NODES,
+        },
         network_node::NetworkNode,
     },
     system::SystemAction,
@@ -20,22 +24,26 @@ impl NetworkDriver {
     )
         requires
             before.has_verified_state(),
-            (self.scheduler)(t) == before.host_state().model().id(),
-            self.nodes_at(t) matches Some(nodes)
-                && nodes.contains_key((self.scheduler)(t).value)
-                && nodes.index((self.scheduler)(t).value) == *before,
+            (self.scheduler)(t) == before.host_state().refine().id(),
+            self.state_at(t) matches Some(state)
+                && state.nodes.contains_key((self.scheduler)(t).value)
+                && state.nodes.index((self.scheduler)(t).value) == *before,
             after.records_step(before, receipt),
-        ensures self.with_call(t, after, receipt).runs_once_at(t),
+        ensures self.state_at(t).unwrap().network.admits(receipt)
+            ==> self.with_call(t, after, receipt).valid_step_at(t),
     {
         self.replacing_call_preserves_prefix(t, after, receipt, t);
+        let updated = self.with_call(t, after, receipt);
+        assert(updated.state_at(t + 1)
+            == self.state_at(t).unwrap().next(t, (self.scheduler)(t), (updated.actions)(t)));
     }
 
-    /// The output at edge `edge` first affects node states at `edge + 1`.
+    /// A recorded call first affects the implementation state at `edge + 1`.
     proof fn replacing_call_preserves_prefix(
         self, edge: nat, after: &NetworkNode, receipt: Option<NodeStep>, t: nat,
     )
         requires t <= edge,
-        ensures self.with_call(edge, after, receipt).nodes_at(t) == self.nodes_at(t),
+        ensures self.with_call(edge, after, receipt).state_at(t) == self.state_at(t),
         decreases t,
     {
         if t > 0 {
@@ -43,19 +51,6 @@ impl NetworkDriver {
             let updated = self.with_call(edge, after, receipt);
             self.replacing_call_preserves_prefix(edge, after, receipt, previous);
             assert((updated.actions)(previous) == (self.actions)(previous));
-            if (self.actions)(previous).receipt matches Some(step)
-                && step.observation.received_from.is_some()
-            {
-                if self.dispatch_has_origin(previous) {
-                    let origin = choose |origin: nat| #[trigger] self.is_send_origin(previous, origin);
-                    assert(updated.is_send_origin(previous, origin));
-                }
-                if updated.dispatch_has_origin(previous) {
-                    let origin = choose |origin: nat| #[trigger] updated.is_send_origin(previous, origin);
-                    assert(self.is_send_origin(previous, origin));
-                }
-            }
-            assert(updated.dispatch_has_origin(previous) == self.dispatch_has_origin(previous));
         }
     }
 
@@ -75,8 +70,11 @@ impl NetworkDriver {
         assert forall |t: nat, edge: nat| #[trigger] self.is_send_origin(t, edge)
             implies (self.action_at(t) matches SystemAction::Host { received_from: Some(origin), .. }
                 && origin == edge) by {
-            let chosen = choose |origin: nat| #[trigger] self.is_send_origin(t, origin);
-            self.origin_is_unique(t, edge, chosen);
+            assert(self.valid_step_at(t));
+            let before = self.state_at(t).unwrap();
+            let node = before.nodes.index((self.scheduler)(t).value);
+            let action = (self.actions)(t);
+            action.after.step_facts(&node, action.receipt);
         };
     }
 
@@ -85,10 +83,11 @@ impl NetworkDriver {
         ensures self.execution().starts_from_bootstrap(),
     {
         broadcast use Set::lemma_map_by_contains;
+        broadcast use Set::lemma_map_contains;
         broadcast use vstd::map::group_map_lemmas;
         let members = self.members@;
         let initial = self.initial;
-        let state = self.snapshot(0).model();
+        let state = self.state_at(0).unwrap().refine();
         let (a, b, c, d) = (members[0], members[1], members[2], members[3]);
         assert(state.host_states.dom() =~= set![a, b, c, d]);
         assert(state.network =~= Set::<Packet>::empty());
@@ -106,104 +105,70 @@ impl NetworkDriver {
     {
         broadcast use Set::lemma_map_by_contains;
         broadcast use vstd::map::group_map_lemmas;
-        let before = self.snapshot(t).model();
-        let after = self.snapshot(t + 1).model();
+        let state = self.state_at(t).unwrap();
+        let before = state.refine();
+        let after = self.state_at(t + 1).unwrap().refine();
         let label = self.action_at(t);
         let id = (self.scheduler)(t);
-        let old_node = self.nodes_at(t).unwrap().index(id.value);
+        let old_node = state.nodes.index(id.value);
         let new_node = (self.actions)(t).after;
         let receipt = (self.actions)(t).receipt;
         new_node.step_facts(&old_node, receipt);
         assert(before.host_states.contains_key(id));
-        assert(before.host_states.index(id) == old_node.host_state().model());
-        assert(after.host_states =~= before.host_states.insert(id, new_node.host_state().model()));
+        assert(before.host_states.index(id) == old_node.host_state().refine());
+        assert(after.host_states =~= before.host_states.insert(id, new_node.host_state().refine()));
         if let Some(step) = receipt {
             if let Some(action) = step.observation.action {
-                assert(new_node.host_state().model().step_with_action(
-                    &old_node.host_state().model(), before.host_states, action, self.sent_at(t),
+                assert(new_node.host_state().refine().step_with_action(
+                    &old_node.host_state().refine(), before.host_states, action, label.sent_packet(),
                 ));
             }
         }
         if label == SystemAction::Stutter {
-            assert(new_node.host_state().model() == old_node.host_state().model());
+            assert(new_node.host_state().refine() == old_node.host_state().refine());
             assert(after.host_states =~= before.host_states);
         }
         assert(commits_host_action(before, after, label));
-        assert(label.sent_packet() == self.sent_at(t));
-        assert(self.sent_before(t + 1) == match self.sent_at(t) {
-            Some(packet) => self.sent_before(t).insert(packet),
-            None => self.sent_before(t),
-        });
-        if let SystemAction::Host { action, received_from: Some(edge), .. } = label {
-            let packet = action.received_packet().unwrap();
-            assert(self.is_send_origin(t, edge));
-            assert(self.sent_at(edge) == Some(packet));
-            assert(self.action_at(edge).sent_packet() == Some(packet));
-            self.earlier_send_recorded(edge, t, packet);
+        state.network.project_call(t, receipt);
+        if let Some(step) = receipt {
+            if let Some(received) = step.observation.received {
+                self.send_from_history(t, received.from);
+                let edge = state.network.origin(received).unwrap();
+                assert(edge < t);
+                assert(self.action_at(edge).sent_packet() == Some(received.packet.model()));
+            }
         }
         assert(records_network_action(before, after, label));
     }
 
-    proof fn earlier_send_recorded(self, edge: nat, t: nat, packet: Packet)
-        requires edge < t, self.sent_at(edge) == Some(packet),
-        ensures self.sent_before(t).contains(packet),
+    /// Each entry comes from the concrete send recorded at a strictly earlier edge.
+    proof fn send_from_history(self, t: nat, position: SendOccurrence)
+        requires
+            self.state_at(t) matches Some(state) && state.network.sends.contains_key(position),
+        ensures
+            ({
+                let send = self.state_at(t).unwrap().network.sends.index(position);
+                &&& send.edge < t
+                &&& (self.actions)(send.edge).receipt matches Some(step)
+                &&& step.observation.action.is_some()
+                &&& step.position == position
+                &&& step.observation.sent == Some(send.packet)
+            }),
         decreases t,
     {
-        let last = (t - 1) as nat;
-        if edge < last {
-            self.earlier_send_recorded(edge, last, packet);
-        } else {
-            assert(edge == last);
-        }
-    }
-
-    proof fn count_monotone(self, from: nat, to: nat, id: u64)
-        requires
-            self.is_valid(),
-            from <= to,
-            self.nodes_at(from) matches Some(nodes) && nodes.contains_key(id),
-        ensures
-            self.nodes_at(to) matches Some(nodes) && nodes.contains_key(id),
-            self.nodes_at(from).unwrap().index(id).step_count()
-                <= self.nodes_at(to).unwrap().index(id).step_count(),
-        decreases to - from,
-    {
         broadcast use vstd::map::group_map_lemmas;
-        if from < to {
-            assert(self.valid_step_at(from));
-            let before = self.nodes_at(from).unwrap();
-            let after = self.nodes_at(from + 1).unwrap();
-            if (self.scheduler)(from).value == id {
-                after.index(id).step_facts(&before.index(id), (self.actions)(from).receipt);
+        if t > 0 {
+            let edge = (t - 1) as nat;
+            let before = self.state_at(edge).unwrap();
+            let action = (self.actions)(edge);
+            if action.receipt matches Some(step)
+                && step.observation.sent.is_some() && step.position == position
+            {
+                action.after.step_facts(&before.nodes.index((self.scheduler)(edge).value), action.receipt);
+                assert(action.receipt.unwrap().observation.action.is_some());
             } else {
-                assert(after.index(id) == before.index(id));
+                self.send_from_history(edge, position);
             }
-            self.count_monotone(from + 1, to, id);
-        }
-    }
-
-    /// A sender's local event index identifies one global edge.
-    proof fn origin_is_unique(self, t: nat, first: nat, second: nat)
-        requires self.is_valid(), self.is_send_origin(t, first), self.is_send_origin(t, second),
-        ensures first == second,
-    {
-        broadcast use vstd::map::group_map_lemmas;
-        if first != second {
-            let (earlier, later) = if first < second { (first, second) } else { (second, first) };
-            assert(self.valid_step_at(earlier));
-            assert(self.valid_step_at(later));
-            assert(self.is_send_origin(t, earlier));
-            assert(self.is_send_origin(t, later));
-            let earlier_id = (self.scheduler)(earlier).value;
-            let later_id = (self.scheduler)(later).value;
-            let earlier_before = self.nodes_at(earlier).unwrap().index(earlier_id);
-            let later_before = self.nodes_at(later).unwrap().index(later_id);
-            let earlier_action = (self.actions)(earlier);
-            let later_action = (self.actions)(later);
-            earlier_action.after.step_facts(&earlier_before, earlier_action.receipt);
-            later_action.after.step_facts(&later_before, later_action.receipt);
-            assert(earlier_id == later_id);
-            self.count_monotone(earlier + 1, later, earlier_id);
         }
     }
 }

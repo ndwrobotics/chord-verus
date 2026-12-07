@@ -249,7 +249,7 @@ impl LocalDriver {
 
         proof {
             assert(states.contains_key(id));
-            assert(states.index(id) == host.model());
+            assert(states.index(id) == host.refine());
         }
         let ghost mut received_from = None::<nat>;
         let ghost action;
@@ -295,7 +295,7 @@ impl LocalDriver {
                 }
                 let delivery = host.receive(packet);
                 assert(refines_delivery(delivery, *host, states, packet.model()));
-                assert(executes_delivery(delivery, host.model(), packet.model()));
+                assert(executes_delivery(delivery, host.refine(), packet.model()));
                 match delivery {
                     Ok(Delivery::Handled(next, sent)) => {
                         assert(refines_step(Ok(Some((next, sent))), *host, states, action));
@@ -305,8 +305,8 @@ impl LocalDriver {
                     Ok(Delivery::Discarded(reason)) => {
                         let ghost discard = reason.model(packet.model());
                         proof {
-                            assert(host.model().step_with_action(&host.model(), states, discard, None));
-                            assert(states.insert(id, host.model()) =~= states);
+                            assert(host.refine().step_with_action(&host.refine(), states, discard, None));
+                            assert(states.insert(id, host.refine()) =~= states);
                         }
                         return (
                             Ok(Outcome::Discarded(reason)),
@@ -329,7 +329,7 @@ impl LocalDriver {
 
         let ghost label = SystemAction::Host { id, action, sent: model_packet(sent), received_from };
         proof {
-            assert(next.model().step_with_action(&host.model(), states, action, model_packet(sent)));
+            assert(next.refine().step_with_action(&host.refine(), states, action, model_packet(sent)));
             model_hosts_insert(self.hosts@, id, next);
         }
         self.hosts.insert(id.value, next);
@@ -424,11 +424,11 @@ impl LocalDriver {
                     {
                         assert(!self.model().list_does_not_skip(id, candidate, removed)) by {
                             broadcast use vstd::seq::group_seq_axioms;
-                            let list = seq![id] + host.model().successors();
+                            let list = seq![id] + host.refine().successors();
                             assert(list.len() == 4);
-                            let skip = if between(id, candidate, host.model().successors()[0]) {
+                            let skip = if between(id, candidate, host.refine().successors()[0]) {
                                 0int
-                            } else if between(host.model().successors()[0], candidate, host.model().successors()[1]) {
+                            } else if between(host.refine().successors()[0], candidate, host.refine().successors()[1]) {
                                 1int
                             } else {
                                 2int
@@ -466,9 +466,9 @@ impl LocalDriver {
             invariant
                 index <= R,
                 id != removed, self.model().is_member(id),
-                host.model() == self.model().host_states.index(id),
+                host.refine() == self.model().host_states.index(id),
                 forall |i: int| 0 <= i < index ==> {
-                    let successor = #[trigger] host.model().successors()[i];
+                    let successor = #[trigger] host.refine().successors()[i];
                     successor == removed || !self.model().is_member(successor)
                 },
             decreases R - index,
@@ -477,7 +477,7 @@ impl LocalDriver {
             if successor.value != removed.value && super::is_live_host(&self.hosts, successor) {
                 proof {
                     broadcast use vstd::seq::group_seq_axioms;
-                    assert(host.model().successors().contains(successor));
+                    assert(host.refine().successors().contains(successor));
                     assert(self.model().is_member(successor));
                 }
                 return true;
@@ -486,7 +486,7 @@ impl LocalDriver {
         }
         proof {
             if self.model().has_live_successor_excluding(id, removed) {
-                let successors = host.model().successors();
+                let successors = host.refine().successors();
                 let live = choose |s: HostID| #[trigger] successors.contains(s) && s != removed
                     && self.model().is_member(s);
                 let i = successors.lemma_contains_to_index(live);
@@ -597,7 +597,7 @@ impl LocalDriver {
     fn host(&self, id: HostID) -> (result: Option<&HostState>)
         ensures match result {
             Some(host) => self.model().host_states.contains_key(id)
-                && host.model() == self.model().host_states.index(id),
+                && host.refine() == self.model().host_states.index(id),
             None => !self.model().host_states.contains_key(id),
         },
     {

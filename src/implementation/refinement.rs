@@ -39,7 +39,8 @@ impl Packet {
 }
 
 impl HostState {
-    pub(crate) open spec fn model(self) -> hosts::HostState {
+    /// Map an executable host to its Chord protocol state.
+    pub(crate) open spec fn refine(self) -> hosts::HostState {
         hosts::HostState {
             id: self.id,
             is_live: self.is_live,
@@ -97,11 +98,11 @@ impl HostState {
     )
         requires
             before == (hosts::HostState {
-                handled_rectify_triggers: model_triggers(keys), ..self.model()
+                handled_rectify_triggers: model_triggers(keys), ..self.refine()
             }),
             self.handled_rectify_triggers@.dom() == keys.insert(key),
             key as int == sender.value as int * TRIGGER_ID_SPACE as int + trigger_id as int,
-        ensures self.model() == (hosts::HostState {
+        ensures self.refine() == (hosts::HostState {
             handled_rectify_triggers: before.handled_rectify_triggers.insert((sender, trigger_id as nat)),
             ..before
         }),
@@ -113,7 +114,7 @@ impl HostState {
 
 pub(crate) open spec fn model_hosts(states: Map<u64, HostState>) -> Map<HostID, hosts::HostState> {
     Map::new(states.dom().map_by(|value: u64| HostID { value }, |id: HostID| id.value),
-        |id: HostID| states.index(id.value).model())
+        |id: HostID| states.index(id.value).refine())
 }
 
 /// Errors and ignored events leave the input untouched and have no transition to refine.
@@ -125,9 +126,9 @@ pub(crate) open spec fn refines_step(
 ) -> bool {
     match result {
         Ok(Some((next, sent))) => {
-            &&& next.model().id() == previous.model().id()
-            &&& next.model().is_live() == previous.model().is_live()
-            &&& next.model().step_with_action(&previous.model(), states, action, model_packet(sent))
+            &&& next.refine().id() == previous.refine().id()
+            &&& next.refine().is_live() == previous.refine().is_live()
+            &&& next.refine().step_with_action(&previous.refine(), states, action, model_packet(sent))
         },
         _ => true,
     }
@@ -153,7 +154,7 @@ pub(crate) open spec fn refines_delivery(
             Ok(Some((next, sent))), previous, states, hosts::HostAction::HandlePacket { packet },
         ),
         Ok(Delivery::Discarded(reason)) =>
-            previous.model().step_with_action(&previous.model(), states, reason.model(packet), None),
+            previous.refine().step_with_action(&previous.refine(), states, reason.model(packet), None),
         _ => true,
     }
 }
@@ -264,7 +265,7 @@ pub(crate) open spec fn model_packet(packet: Option<Packet>) -> Option<hosts::Pa
 
 pub(crate) open spec fn model_result(result: EventResult) -> Option<(hosts::HostState, Option<hosts::Packet>)> {
     match result {
-        Ok(Some((next, sent))) => Some((next.model(), model_packet(sent))),
+        Ok(Some((next, sent))) => Some((next.refine(), model_packet(sent))),
         _ => None,
     }
 }

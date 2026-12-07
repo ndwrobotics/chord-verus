@@ -16,6 +16,8 @@ A Verus model of Chord ring maintenance, written in Rust.
    and proves eventual idealness under the convergence assumptions.
 4. Read the [driver contract](src/implementation/driver_contract.rs) for the
    initialization, atomic event, failure, network, and progress conditions.
+   [`HostState::refine`](src/implementation/refinement.rs) maps an executable
+   host to its protocol state.
    [`LocalDriver`](src/implementation/local_driver.rs) is the in-memory
    implementation. Its [proofs](src/implementation/local_driver/proofs.rs)
    show that its finite runs from bootstrap meet the refinement contract. The
@@ -24,7 +26,10 @@ A Verus model of Chord ring maintenance, written in Rust.
 5. [`NetworkNode`](src/implementation/network_node.rs) runs the TCP transport
    and maintenance loop on one node per process. The ghost
    [`NetworkDriver`](src/implementation/network_driver/network_driver.rs) defines
-   the collective execution and states the refinement theorem. The
+   the collective execution over node states and an explicit
+   [implementation network](src/implementation/network_driver/network.rs).
+   [`ImplementationState::refine`](src/implementation/network_driver/network_driver.rs)
+   maps each global snapshot to a protocol `SpecState`. The
    [proofs](src/implementation/network_driver/proofs.rs) establish the theorem,
    and the [host adapters](src/implementation/network_driver/host_steps.rs)
    supply the local event facts.
@@ -61,10 +66,10 @@ A Verus model of Chord ring maintenance, written in Rust.
   step record, either a host action or a stutter, and retains send-occurrence
   witnesses through its queues.
   [`NetworkDriver::run_once`](src/implementation/network_driver/network_driver.rs)
-  calls the scheduled node's executable event loop. Each ghost action carries
-  the scheduled node's resulting state and optional receipt. `nodes_at` replays
-  the actions from bootstrap, checking the event-loop contract and the earlier
-  send for every dispatch. It returns `None` for any invalid prefix.
+  calls the scheduled node's executable event loop. `state_at` replays the
+  resulting states and receipts from bootstrap. Each edge checks the host-loop
+  contract, records any concrete send in the network state, and matches any
+  dispatch to the same concrete packet at its earlier send occurrence.
   `NetworkDriver::is_valid` requires every prefix to be valid. The refinement
   theorem projects any valid driver trace to a valid Chord system execution.
   Loopback tests exercise the transport and local event loop.
