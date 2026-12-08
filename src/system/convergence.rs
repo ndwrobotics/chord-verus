@@ -5,6 +5,7 @@ mod neighbors;
 mod successor_lists;
 mod progress;
 mod routing;
+mod membership;
 
 pub(crate) use progress::MaintenanceWindow;
 

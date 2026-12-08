@@ -78,6 +78,17 @@ A stabilization reply that changes a successor list must supply the current list
 
 `SpecState::init` establishes Zave's invariant and live-host well-formedness. The join proof transfers a live successor witness and shows that the joining list preserves all existing principals. Each other admitted step preserves the same facts, which `invariant_holds_at` carries to every state. [Trace preservation](src/system/preservation.rs)
 
+### After membership losses stop
+
+Valid initialization and registration restrict each member to one of the
+`2^63` positions. Once membership losses cease, each later join strictly
+increases the live set. The finite-set argument establishes an eventual
+stable suffix even if some joins happen after the last loss. A final join
+may occur arbitrarily late, so the maintenance deadline starts at the
+stable suffix. The corollary requires a valid protocol execution
+and bounded maintenance at every possible stable anchor.
+[Finite membership proof](src/system/convergence/membership.rs)
+
 ## Bounded maintenance
 
 `MaintenanceWindow` supplies a stable-membership start state, an observation end state, and a positive budget `G` in global edges. [Maintenance predicates](src/system/convergence/progress.rs)
