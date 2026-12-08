@@ -8,6 +8,7 @@ use crate::{
 };
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
 pub(crate) mod driver_contract;
 mod local_driver;
 pub mod network_driver;

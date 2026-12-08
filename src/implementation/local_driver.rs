@@ -1,4 +1,4 @@
-//! In-memory implementation of the [driver contract](super::driver_contract).
+//! In-memory driver for the executable Chord hosts.
 //!
 //! The caller selects one event at a time. The shared host map supplies the
 //! pre-state for joins and timeouts and lets the driver check failure guards.
@@ -7,14 +7,11 @@
 //! guarantee from bootstrap. Bounded maintenance and ring preservation
 //! require separate evidence about a run.
 
-use super::{
-    driver_contract::DriverSnapshot, routing::LookupStep, CounterExhausted, Delivery, DiscardReason,
-    HostState, LookupStatus, Packet,
-};
+use super::{routing::LookupStep, CounterExhausted, Delivery, DiscardReason, HostState, LookupStatus, Packet};
 use crate::{
     hosts::R,
     ring::{between_exec, HostID},
-    system::SystemAction,
+    system::{SpecState, SystemAction},
 };
 use std::collections::HashMap;
 use vstd::prelude::*;
@@ -38,7 +35,7 @@ use super::{
     },
 };
 #[cfg(verus_keep_ghost)]
-use crate::{hosts::HostAction, ring::{between, M}, system::SpecState};
+use crate::{hosts::HostAction, ring::{between, M}};
 #[cfg(verus_keep_ghost)]
 use proofs::{
     history_can_deliver, model_history, model_history_empty, model_history_push, model_hosts_insert,
@@ -73,12 +70,17 @@ pub(crate) struct LocalDriver {
     actions: Ghost<Seq<SystemAction>>,
     call_hosts: Ghost<Seq<HostID>>,
     send_edges: Ghost<Seq<nat>>,
-    snapshots: Ghost<Seq<DriverSnapshot>>,
+    snapshots: Ghost<Seq<SpecState>>,
 }
 
 impl LocalDriver {
-    pub(crate) closed spec fn snapshot(&self) -> DriverSnapshot {
-        DriverSnapshot { hosts: self.hosts@, sent_packets: model_history(self.history@) }
+    pub(crate) closed spec fn model(&self) -> SpecState {
+        SpecState::from_parts(model_hosts(self.hosts@), model_history(self.history@))
+    }
+
+    /// Lookup uses the number of entries in the executable host map.
+    pub(crate) closed spec fn host_count(&self) -> nat {
+        self.hosts@.len()
     }
 
     pub(crate) closed spec fn sent_packets(&self) -> Seq<Packet> {
@@ -98,7 +100,7 @@ impl LocalDriver {
         self.send_edges@
     }
 
-    pub(crate) closed spec fn snapshots(&self) -> Seq<DriverSnapshot> {
+    pub(crate) closed spec fn snapshots(&self) -> Seq<SpecState> {
         self.snapshots@
     }
 
@@ -110,8 +112,8 @@ impl LocalDriver {
             driver.actions().len() == 0,
             driver.valid_provenance(),
             driver.valid_trace(),
-            driver.execution().starts_from_bootstrap(),
-            driver.snapshots() == seq![driver.snapshot()],
+            driver.padded_protocol().trace(0).init(),
+            driver.snapshots() == seq![driver.model()],
     {
         let a = HostID::new(0);
         let b = HostID::new(10);
@@ -162,11 +164,11 @@ impl LocalDriver {
             driver.sent_packets().len() == 0,
             driver.valid_provenance(),
             driver.valid_trace(),
-            driver.snapshots() == seq![driver.snapshot()],
-            driver.execution().starts_from_bootstrap() == driver.model().init(),
+            driver.snapshots() == seq![driver.model()],
+            driver.padded_protocol().trace(0).init() == driver.model().init(),
             driver.model() == SpecState::from_parts(model_hosts(hosts@), Set::empty()),
     {
-        let ghost initial = DriverSnapshot { hosts: hosts@, sent_packets: Set::empty() };
+        let ghost initial = SpecState::from_parts(model_hosts(hosts@), Set::empty());
         let ghost snapshots = seq![initial];
         let driver = Self {
             hosts,
@@ -232,9 +234,9 @@ impl LocalDriver {
         ensures
             final(self).valid_provenance(),
             final(self).valid_trace(),
-            final(self).snapshots() == old(self).snapshots().push(final(self).snapshot()),
+            final(self).snapshots() == old(self).snapshots().push(final(self).model()),
             final(self).call_hosts() == old(self).call_hosts().push(id),
-            final(self).execution().starts_from_bootstrap() == old(self).execution().starts_from_bootstrap(),
+            final(self).padded_protocol().trace(0).init() == old(self).padded_protocol().trace(0).init(),
             final(self).completes(old(self), id, event, result),
             final(self).model().next(old(self).model()),
             !matches!(result, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
@@ -263,7 +265,7 @@ impl LocalDriver {
         let ghost edge = previous.actions().len();
         self.actions = Ghost(previous.actions().push(action));
         self.call_hosts = Ghost(previous.call_hosts().push(id));
-        self.snapshots = Ghost(previous.snapshots().push(self.snapshot()));
+        self.snapshots = Ghost(previous.snapshots().push(self.model()));
         if let Ok(Outcome::Applied { sent_index: Some(_) }) = result {
             self.send_edges = Ghost(previous.send_origins().push(edge));
         }
