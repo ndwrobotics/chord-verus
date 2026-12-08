@@ -49,6 +49,27 @@ impl SpecExecution {
         }
     }
 
+    pub(crate) proof fn handled_notification_recipient_is_live(
+        self, stable_from: nat, at: nat,
+    )
+        requires
+            self.valid_step_at(at),
+            self.handled_notification_from_departed_host(stable_from, at).is_some(),
+        ensures self.trace(at).is_member(
+            self.handled_notification_from_departed_host(stable_from, at).unwrap().0,
+        ),
+    {
+        if let SystemAction::Host { id, action: HostAction::HandlePacket { packet }, sent, .. }
+            = (self.actions)(at)
+        {
+            let before = self.trace(at).host_states;
+            let after = self.trace(at + 1).host_states;
+            assert(after.index(id).step_with_action(
+                &before.index(id), before, HostAction::HandlePacket { packet }, sent,
+            ));
+        }
+    }
+
     /// Windows are half-open in edges. State `end` is observable.
     pub(crate) open spec fn bounded_starts(self, window: MaintenanceWindow) -> bool {
         forall |id: HostID, from: nat| window.stable_from <= from

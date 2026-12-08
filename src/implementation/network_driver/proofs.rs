@@ -4,7 +4,7 @@ use super::NetworkDriver;
 use crate::{
     hosts::Packet,
     implementation::{
-        driver_contract::{commits_host_action, records_network_action},
+        driver_contract::{commits_host_action, records_network_action, refine_driver_step},
         network_driver::{
             host_steps::bootstrap_host,
             local_trace::{NodeStep, SendOccurrence},
@@ -13,7 +13,7 @@ use crate::{
         network_node::NetworkNode,
     },
     ring::HostID,
-    system::SystemAction,
+    system::{SpecExecution, SystemAction},
 };
 use vstd::prelude::*;
 
@@ -55,25 +55,28 @@ impl NetworkDriver {
         }
     }
 
-    pub(super) proof fn prove_driver_conditions(self)
+    /// Every valid schedule of executable calls projects to a valid Chord execution.
+    pub(crate) proof fn refine(self) -> (execution: SpecExecution)
         requires self.is_valid(),
         ensures
-            self.execution().starts_from_bootstrap(),
-            forall |t: nat| #[trigger] self.execution().conforms_at(t),
-            forall |t: nat| !#[trigger] self.execution().protocol_view().is_join(t),
+            execution == self.protocol_view(),
+            execution.is_valid(),
+            forall |t: nat| !#[trigger] execution.is_join(t),
+            forall |t: nat| #[trigger] execution.trace(t) == self.state_at(t).unwrap().refine(),
             forall |t: nat, edge: nat| #[trigger] self.is_send_origin(t, edge)
-                ==> (self.action_at(t) matches SystemAction::Host { received_from: Some(origin), .. }
+                ==> ((execution.actions)(t) matches SystemAction::Host { received_from: Some(origin), .. }
                     && origin == edge),
     {
         self.prove_initialization();
+        let execution = self.protocol_view();
         assert forall |t: nat|
-            #![trigger self.execution().conforms_at(t)]
-            #![trigger self.execution().protocol_view().is_join(t)]
-            self.execution().conforms_at(t) && !self.execution().protocol_view().is_join(t) by {
+            #![trigger execution.valid_step_at(t)]
+            #![trigger execution.is_join(t)]
+            execution.valid_step_at(t) && !execution.is_join(t) by {
             self.prove_step(t);
         };
         assert forall |t: nat, edge: nat| #[trigger] self.is_send_origin(t, edge)
-            implies (self.action_at(t) matches SystemAction::Host { received_from: Some(origin), .. }
+            implies ((execution.actions)(t) matches SystemAction::Host { received_from: Some(origin), .. }
                 && origin == edge) by {
             assert(self.valid_step_at(t));
             let before = self.state_at(t).unwrap();
@@ -81,11 +84,12 @@ impl NetworkDriver {
             let action = (self.actions)(t);
             action.after.step_facts(&node, action.receipt);
         };
+        execution
     }
 
     proof fn prove_initialization(self)
         requires self.starts_from_bootstrap(),
-        ensures self.execution().starts_from_bootstrap(),
+        ensures self.protocol_view().trace(0).init(),
     {
         broadcast use Set::lemma_map_by_contains;
         broadcast use Set::lemma_map_contains;
@@ -106,7 +110,7 @@ impl NetworkDriver {
 
     proof fn prove_step(self, t: nat)
         requires self.valid_step_at(t),
-        ensures self.execution().conforms_at(t), !self.execution().protocol_view().is_join(t),
+        ensures self.protocol_view().valid_step_at(t), !self.protocol_view().is_join(t),
     {
         broadcast use Set::lemma_map_by_contains;
         broadcast use vstd::map::group_map_lemmas;
@@ -144,6 +148,7 @@ impl NetworkDriver {
             }
         }
         assert(records_network_action(before, after, label));
+        refine_driver_step(before, after, label);
         assert forall |member: HostID| #[trigger] after.is_member(member)
             implies before.is_member(member) by {
             if member == id {

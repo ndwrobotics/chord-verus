@@ -4,9 +4,7 @@ use super::{Event, LocalDriver, Outcome};
 use crate::{
     hosts::{self, HostAction, R},
     implementation::{
-        driver_contract::{
-            commits_host_action, records_network_action, refine_driver_step, DriverExecution,
-        },
+        driver_contract::{commits_host_action, records_network_action, refine_driver_step},
         refinement::{discard_reason, local_failure, model_hosts, packet_transition, timer_transition},
         CounterExhausted, DiscardReason, HostState, Packet,
     },
@@ -57,61 +55,51 @@ impl Event {
 }
 
 impl LocalDriver {
-    pub(crate) open spec fn model(&self) -> SpecState {
-        self.snapshot().model()
-    }
-
-    /// Only the prefix ending at `actions().len()` is part of this run.
-    pub(crate) open spec fn execution(&self) -> DriverExecution {
-        let snapshots = self.snapshots();
-        let actions = self.actions();
-        DriverExecution { snapshot: |t: nat| snapshots[t as int], action: |t: nat| actions[t as int] }
-    }
-
     pub(crate) open spec fn valid_trace(&self) -> bool {
+        let execution = self.padded_protocol();
         self.snapshots().len() == self.actions().len() + 1
-            && self.snapshots()[self.actions().len() as int] == self.snapshot()
+            && self.snapshots()[self.actions().len() as int] == self.model()
             && self.call_hosts().len() == self.actions().len()
-            && forall |t: nat| t < self.actions().len() ==> #[trigger] self.execution().conforms_at(t)
+            && forall |t: nat| t < self.actions().len() ==> #[trigger] execution.valid_step_at(t)
     }
 
     /// `bootstrap` supplies the initial-state premise and `step` preserves it.
     pub(crate) proof fn refine_trace(&self)
-        requires self.valid_trace(), self.execution().starts_from_bootstrap(),
-        ensures self.execution().protocol_view().valid_prefix(self.actions().len()),
+        requires self.valid_trace(), self.padded_protocol().trace(0).init(),
+        ensures self.padded_protocol().valid_prefix(self.actions().len()),
     {
-        self.execution().refine_prefix(self.actions().len());
     }
 
     /// A total projection for reuse of trace theorems. All edges past the
     /// recorded prefix are stutters at the final executable snapshot.
     pub(crate) open spec fn padded_protocol(&self) -> SpecExecution {
-        let end = self.actions().len();
-        let prefix = self.execution();
+        let snapshots = self.snapshots();
+        let actions = self.actions();
+        let end = actions.len();
         SpecExecution::from_parts(
-            |t: nat| if t <= end { (prefix.snapshot)(t).model() } else { self.model() },
-            |t: nat| if t < end { (prefix.action)(t) } else { SystemAction::Stutter },
+            |t: nat| if t <= end { snapshots[t as int] } else { self.model() },
+            |t: nat| if t < end { actions[t as int] } else { SystemAction::Stutter },
         )
     }
 
     pub(crate) open spec fn trace_preserves_ring(&self) -> bool {
-        let prefix = self.execution().protocol_view();
-        (forall |t: nat| t < self.actions().len() ==> #[trigger] prefix.join_preserves_at(t))
-            && (forall |t: nat| t < self.actions().len() ==> prefix.trace(t + 1)
-                .list_changing_reply_is_current(prefix.trace(t), #[trigger] (prefix.actions)(t)))
+        let execution = self.padded_protocol();
+        (forall |t: nat| t < self.actions().len() ==> #[trigger] execution.join_preserves_at(t))
+            && (forall |t: nat| t < self.actions().len() ==> execution.trace(t + 1)
+                .list_changing_reply_is_current(execution.trace(t), #[trigger] (execution.actions)(t)))
     }
 
     /// Every recorded snapshot satisfies Zave's invariant and its six corollaries
     /// if joins preserve the invariant and list-changing replies are current.
     pub(crate) proof fn refine_with_invariant(&self) -> (execution: SpecExecution)
         requires
-            self.valid_trace(), self.execution().starts_from_bootstrap(), self.trace_preserves_ring(),
+            self.valid_trace(), self.padded_protocol().trace(0).init(), self.trace_preserves_ring(),
         ensures
             execution == self.padded_protocol(),
             execution.is_valid(), execution.invariant_preservation_assumptions(),
             forall |t: nat| t <= self.actions().len() ==> ({
                 let state = #[trigger] execution.trace(t);
-                state == self.snapshots()[t as int].model() && state.has_ring_safety()
+                state == self.snapshots()[t as int] && state.has_ring_safety()
             }),
     {
         let execution = self.refine_padded_trace();
@@ -119,7 +107,7 @@ impl LocalDriver {
         let end = self.actions().len();
         assert forall |t: nat| t <= end implies ({
             let state = #[trigger] execution.trace(t);
-            state == self.snapshots()[t as int].model() && state.has_ring_safety()
+            state == self.snapshots()[t as int] && state.has_ring_safety()
         }) by {
             execution.ring_safety_holds_at(t);
         };
@@ -128,23 +116,15 @@ impl LocalDriver {
 
     /// The finite projection is still a valid execution after padding with stutters.
     proof fn refine_padded_trace(&self) -> (execution: SpecExecution)
-        requires self.valid_trace(), self.execution().starts_from_bootstrap(),
+        requires self.valid_trace(), self.padded_protocol().trace(0).init(),
         ensures execution == self.padded_protocol(), execution.is_valid(),
     {
         self.refine_trace();
-        let prefix = self.execution().protocol_view();
         let execution = self.padded_protocol();
         let end = self.actions().len();
         assert(execution.trace(end) == self.model());
         assert forall |t: nat| #[trigger] execution.valid_step_at(t) by {
-            if t < end {
-                assert(prefix.valid_step_at(t));
-                let action = (prefix.actions)(t);
-                if let SystemAction::Host { received_from: Some(origin), .. } = action {
-                    assert(origin < t);
-                    assert((execution.actions)(origin) == (prefix.actions)(origin));
-                }
-            } else {
+            if end <= t {
                 self.model().label_stutter();
             }
         };
@@ -158,25 +138,11 @@ impl LocalDriver {
             execution == self.padded_protocol(), execution.is_valid(),
         ensures execution.invariant_preservation_assumptions(),
     {
-        let prefix = self.execution().protocol_view();
         let end = self.actions().len();
         assert(execution.trace(end) == self.model());
-        assert(execution.list_changing_replies_are_current()) by {
-            assert forall |t: nat| execution.trace(t + 1).list_changing_reply_is_current(
-                execution.trace(t), #[trigger] (execution.actions)(t),
-            ) by {
-                if t < end {
-                    assert(prefix.trace(t + 1).list_changing_reply_is_current(prefix.trace(t), (prefix.actions)(t)));
-                }
-            };
-        };
+        assert(execution.list_changing_replies_are_current());
         assert forall |t: nat| #[trigger] execution.join_preserves_at(t) by {
-            if t < end {
-                assert(prefix.join_preserves_at(t));
-                assert(execution.trace(t) == prefix.trace(t));
-                assert(execution.trace(t + 1) == prefix.trace(t + 1));
-                assert(prefix.is_join(t) == execution.is_join(t));
-            } else {
+            if end <= t {
                 assert(execution.trace(t) == execution.trace(t + 1));
                 assert(!execution.is_join(t));
             }
@@ -206,10 +172,10 @@ impl LocalDriver {
             previous.valid_provenance(),
             self.actions() == previous.actions().push(action),
             self.call_hosts().len() == self.actions().len(),
-            self.snapshots() == previous.snapshots().push(self.snapshot()),
+            self.snapshots() == previous.snapshots().push(self.model()),
             commits_host_action(previous.model(), self.model(), action),
             records_network_action(previous.model(), self.model(), action),
-            action.has_valid_origin(previous.actions().len(), previous.execution().action),
+            action.has_valid_origin(previous.actions().len(), |t: nat| previous.actions()[t as int]),
             match result {
                 Ok(Outcome::Applied { sent_index: Some(index) }) =>
                     index == previous.sent_packets().len()
@@ -230,27 +196,26 @@ impl LocalDriver {
         let history = previous.sent_packets();
         let actions = previous.actions();
         let send_edges = previous.send_origins();
-        let previous_execution = previous.execution();
+        let previous_execution = previous.padded_protocol();
         let edge = actions.len();
         refine_driver_step(previous.model(), self.model(), action);
-        let execution = self.execution();
-        assert forall |t: nat| t < self.actions().len() implies #[trigger] execution.conforms_at(t) by {
-            let label = (execution.action)(t);
+        let execution = self.padded_protocol();
+        assert forall |t: nat| t < self.actions().len() implies #[trigger] execution.valid_step_at(t) by {
+            let label = (execution.actions)(t);
             if t < edge {
-                assert(previous_execution.conforms_at(t));
-                assert((execution.snapshot)(t) == (previous_execution.snapshot)(t));
-                assert((execution.snapshot)(t + 1) == (previous_execution.snapshot)(t + 1));
-                assert(label == (previous_execution.action)(t));
+                assert(previous_execution.valid_step_at(t));
+                assert(execution.trace(t) == previous_execution.trace(t));
+                assert(execution.trace(t + 1) == previous_execution.trace(t + 1));
+                assert(label == (previous_execution.actions)(t));
             } else {
                 assert(t == edge);
-                assert((execution.snapshot)(t).model() == previous.model());
-                assert((execution.snapshot)(t + 1).model() == self.model());
+                assert(execution.trace(t) == previous.model());
+                assert(execution.trace(t + 1) == self.model());
                 assert(label == action);
-                assert(action.has_valid_origin(edge, previous_execution.action));
             }
             if let SystemAction::Host { received_from: Some(origin), .. } = label {
                 assert(origin < t);
-                assert((execution.action)(origin) == (previous_execution.action)(origin));
+                assert((execution.actions)(origin) == actions[origin as int]);
             }
         };
         assert forall |index: int| 0 <= index < self.sent_packets().len() implies ({
@@ -328,7 +293,7 @@ impl LocalDriver {
         } else {
             match event {
                 Event::Stabilize => host.stabilize_from_successor_req(),
-                Event::Lookup { start, key } => host.begin_lookup(start, key, self.snapshot().hosts.len()),
+                Event::Lookup { start, key } => host.begin_lookup(start, key, self.host_count()),
                 Event::LookupTimeout { request_id } => host.lookup_timeout(request_id as nat),
                 Event::Timeout { request_id } => timer_transition(host, states, request_id),
                 Event::Deliver { sent_index } if sent_index < self.sent_packets().len() =>

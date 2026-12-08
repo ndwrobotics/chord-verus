@@ -13,10 +13,7 @@ use vstd::prelude::*;
 use super::network::ImplementationNetwork;
 #[cfg(verus_keep_ghost)]
 use crate::{
-    implementation::{
-        driver_contract::{DriverExecution, DriverSnapshot},
-        refinement::model_packet,
-    },
+    implementation::refinement::{model_hosts, model_packet},
     system::{SpecExecution, SpecState, SystemAction},
 };
 
@@ -49,14 +46,10 @@ pub(crate) ghost struct ImplementationState {
 impl ImplementationState {
     /// Refine every node's host state and project the concrete send history to protocol packets.
     pub(crate) open spec fn refine(self) -> SpecState {
-        self.snapshot().model()
-    }
-
-    pub(crate) open spec fn snapshot(self) -> DriverSnapshot {
-        DriverSnapshot {
-            hosts: self.nodes.map_values(|node: NetworkNode| node.host_state()),
-            sent_packets: self.network.packets(),
-        }
+        SpecState::from_parts(
+            model_hosts(self.nodes.map_values(|node: NetworkNode| node.host_state())),
+            self.network.packets(),
+        )
     }
 
     pub(crate) open spec fn next(self, edge: nat, host: HostID, action: NetworkAction) -> Option<Self> {
@@ -184,30 +177,11 @@ impl NetworkDriver {
         }
     }
 
-    pub(crate) open spec fn execution(self) -> DriverExecution {
-        DriverExecution {
-            snapshot: |t: nat| self.state_at(t).unwrap().snapshot(),
-            action: |t: nat| self.action_at(t),
-        }
-    }
-
-    /// Every valid schedule of executable calls projects to a valid Chord execution.
-    pub(crate) proof fn refine(self) -> (execution: DriverExecution)
-        requires self.is_valid(),
-        ensures
-            execution == self.execution(),
-            execution.protocol_view().is_valid(),
-            forall |t: nat| !#[trigger] execution.protocol_view().is_join(t),
-            forall |t: nat| #[trigger] execution.protocol_view().trace(t)
-                == self.state_at(t).unwrap().refine(),
-            forall |t: nat, edge: nat| #[trigger] self.is_send_origin(t, edge)
-                ==> ((execution.action)(t) matches SystemAction::Host { received_from: Some(origin), .. }
-                    && origin == edge),
-    {
-        self.prove_driver_conditions();
-        let execution = self.execution();
-        execution.refine_execution();
-        execution
+    pub(crate) open spec fn protocol_view(self) -> SpecExecution {
+        SpecExecution::from_parts(
+            |t: nat| self.state_at(t).unwrap().refine(),
+            |t: nat| self.action_at(t),
+        )
     }
 
     /// Every projected snapshot satisfies Zave's invariant and its six corollaries.
@@ -215,17 +189,16 @@ impl NetworkDriver {
     pub(crate) proof fn refine_with_invariant(self) -> (execution: SpecExecution)
         requires
             self.is_valid(),
-            self.execution().protocol_view().list_changing_replies_are_current(),
+            self.protocol_view().list_changing_replies_are_current(),
         ensures
-            execution == self.execution().protocol_view(),
+            execution == self.protocol_view(),
             execution.is_valid(),
             forall |t: nat| ({
                 let state = #[trigger] execution.trace(t);
                 state == self.state_at(t).unwrap().refine() && state.has_ring_safety()
             }),
     {
-        let driver_execution = self.refine();
-        let execution = driver_execution.protocol_view();
+        let execution = self.refine();
         execution.establish_preservation_without_joins();
         assert forall |t: nat| (#[trigger] execution.trace(t)).has_ring_safety() by {
             execution.ring_safety_holds_at(t);

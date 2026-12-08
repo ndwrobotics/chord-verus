@@ -14,13 +14,13 @@ A Verus model of Chord ring maintenance, written in Rust.
    principal members, and the extended successor-list properties. The
    [convergence proof](src/system/convergence.rs) defines ideal ring states
    and proves eventual idealness under the convergence assumptions.
-4. Read the [driver contract](src/implementation/driver_contract.rs) for the
-   initialization, atomic event, failure, network, and progress conditions.
+4. Read the [shared step proof](src/implementation/driver_contract.rs) for how
+   a committed host action and its send history give a protocol transition.
    [`HostState::refine`](src/implementation/refinement.rs) maps an executable
    host to its protocol state.
    [`LocalDriver`](src/implementation/local_driver.rs) is the in-memory
    implementation. Its [proofs](src/implementation/local_driver/proofs.rs)
-   show that its finite runs from bootstrap meet the refinement contract. The
+   project its finite runs from bootstrap directly to valid protocol prefixes. The
    [project assumptions](ASSUMPTIONS.md#driver-refinement-contract) describe
    what the driver enforces and what convergence additionally requires.
 5. [`NetworkNode`](src/implementation/network_node.rs) runs the TCP transport
@@ -30,7 +30,8 @@ A Verus model of Chord ring maintenance, written in Rust.
    [implementation network](src/implementation/network_driver/network.rs).
    [`ImplementationState::refine`](src/implementation/network_driver/network_driver.rs)
    maps each global snapshot to a protocol `SpecState`. The
-   [proofs](src/implementation/network_driver/proofs.rs) establish the theorem,
+   [refinement proof](src/implementation/network_driver/proofs.rs) maps valid
+   schedules directly to `SpecExecution`,
    and the [host adapters](src/implementation/network_driver/host_steps.rs)
    supply the local event facts.
 

@@ -196,8 +196,7 @@ impl LocalDriver {
                     <= execution.handled_notification_from_departed_host(window.stable_from, at).unwrap().1 by {
                 let (recipient, _) = execution.handled_notification_from_departed_host(window.stable_from, at).unwrap();
                 assert(at < window.end);
-                assert(self.execution().conforms_at(at));
-                assert(execution.trace(at).is_member(recipient));
+                execution.handled_notification_recipient_is_live(window.stable_from, at);
                 execution.same_membership_at(window.stable_from, window.stable_from, at);
                 self.scheduled_host_advances(timing, recipient, window.stable_from, timing.host_steps);
                 self.host_clock_growth(recipient, window.stable_from + window.gap, at);
@@ -216,7 +215,7 @@ impl LocalDriver {
     /// This is a finite-trace theorem about calls to the executable driver.
     pub(crate) proof fn stabilize_within_deadline(&self, timing: LocalTiming) -> (finished: nat)
         requires
-            self.valid_trace(), self.execution().starts_from_bootstrap(), self.trace_preserves_ring(),
+            self.valid_trace(), self.padded_protocol().trace(0).init(), self.trace_preserves_ring(),
             self.stable_membership(timing.stable_from),
             self.maintenance_window(timing).gap > 0, self.stabilization_deadline(timing) <= self.actions().len(),
             self.bounded_schedule(timing), self.local_starts(timing),
@@ -224,7 +223,7 @@ impl LocalDriver {
         ensures
             timing.stable_from <= finished <= self.stabilization_deadline(timing),
             forall |t: nat| finished <= t <= self.actions().len()
-                ==> #[trigger] self.snapshots()[t as int].model().is_ideal(),
+                ==> #[trigger] self.snapshots()[t as int].is_ideal(),
             self.model().is_ideal(),
     {
         let execution = self.refine_with_invariant();
@@ -232,10 +231,10 @@ impl LocalDriver {
         self.local_deadlines_imply_global(timing, execution);
         let finished = protocol_convergence(execution, self.maintenance_window(timing));
         assert forall |t: nat| finished <= t <= self.actions().len()
-            implies #[trigger] self.snapshots()[t as int].model().is_ideal() by {
+            implies #[trigger] self.snapshots()[t as int].is_ideal() by {
             execution.ideal_at(t, finished);
         };
-        assert(self.snapshots()[self.actions().len() as int] == self.snapshot());
+        assert(self.snapshots()[self.actions().len() as int] == self.model());
         finished
     }
 }
