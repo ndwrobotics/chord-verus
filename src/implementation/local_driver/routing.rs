@@ -342,11 +342,18 @@ mod tests {
             .chain(0..112)
             .map(HostID::new)
             .collect();
-        let hosts = positions.iter().enumerate().map(|(i, &member)| {
-            let successors = [1, 2, 3].map(|step| positions[(i + step) % positions.len()]);
-            let predecessor = positions[(i + positions.len() - 1) % positions.len()];
-            (member.value, HostState::new(member, successors, predecessor))
-        }).collect();
+        let hosts = positions
+            .iter()
+            .enumerate()
+            .map(|(i, &member)| {
+                let successors = [1, 2, 3].map(|step| positions[(i + step) % positions.len()]);
+                let predecessor = positions[(i + positions.len() - 1) % positions.len()];
+                (
+                    member.value,
+                    HostState::new(member, successors, predecessor),
+                )
+            })
+            .collect();
         let driver = LocalDriver::new(hosts);
         let router = driver.snapshot_router();
 
@@ -365,19 +372,27 @@ mod tests {
 
         let start = positions[0];
         let key = HostID::new(95);
-        let successor_result = driver.route(start, key, None).map(|(owner, hops)| (owner.value, hops));
-        let finger_result = router.route(start, key).map(|(owner, hops)| (owner.value, hops));
+        let successor_result = driver
+            .route(start, key, None)
+            .map(|(owner, hops)| (owner.value, hops));
+        let finger_result = router
+            .route(start, key)
+            .map(|(owner, hops)| (owner.value, hops));
         assert_eq!(successor_result, Some((95, 111)));
         assert_eq!(finger_result, Some((95, 6)));
         assert_eq!(router.lookup(start, key).map(|owner| owner.value), Some(95));
 
         let adjacent = positions[1];
         assert_eq!(
-            router.route(start, adjacent).map(|(owner, hops)| (owner.value, hops)),
+            router
+                .route(start, adjacent)
+                .map(|(owner, hops)| (owner.value, hops)),
             Some((adjacent.value, 1)),
         );
         assert_eq!(
-            router.route(start, start).map(|(owner, hops)| (owner.value, hops)),
+            router
+                .route(start, start)
+                .map(|(owner, hops)| (owner.value, hops)),
             Some((start.value, 0)),
         );
     }
@@ -387,20 +402,38 @@ mod tests {
         let modulus = 1u64 << M;
         let half = modulus / 2;
         let ids = [1, half - 5, half - 3, half + 1, modulus - 4];
-        let hosts = ids.iter().enumerate().map(|(index, &value)| {
-            let member = HostID::new(value);
-            let successors = [1, 2, 3].map(|offset| HostID::new(ids[(index + offset) % ids.len()]));
-            let predecessor = HostID::new(ids[(index + ids.len() - 1) % ids.len()]);
-            (value, HostState::new(member, successors, predecessor))
-        }).collect();
+        let hosts = ids
+            .iter()
+            .enumerate()
+            .map(|(index, &value)| {
+                let member = HostID::new(value);
+                let successors =
+                    [1, 2, 3].map(|offset| HostID::new(ids[(index + offset) % ids.len()]));
+                let predecessor = HostID::new(ids[(index + ids.len() - 1) % ids.len()]);
+                (value, HostState::new(member, successors, predecessor))
+            })
+            .collect();
         let driver = LocalDriver::new(hosts);
         let router = driver.snapshot_router();
         let start = HostID::new(modulus - 4);
         let key = HostID::new(half - 2);
 
-        assert_eq!(router.tables[&start.value][(M - 1) as usize].value, half - 3);
-        assert_eq!(router.route(start, key).map(|(owner, hops)| (owner.value, hops)), Some((half + 1, 2)));
-        assert_eq!(driver.route(start, key, None).map(|(owner, hops)| (owner.value, hops)), Some((half + 1, 4)));
+        assert_eq!(
+            router.tables[&start.value][(M - 1) as usize].value,
+            half - 3
+        );
+        assert_eq!(
+            router
+                .route(start, key)
+                .map(|(owner, hops)| (owner.value, hops)),
+            Some((half + 1, 2))
+        );
+        assert_eq!(
+            driver
+                .route(start, key, None)
+                .map(|(owner, hops)| (owner.value, hops)),
+            Some((half + 1, 4))
+        );
     }
 
     #[test]
@@ -411,7 +444,10 @@ mod tests {
         for (i, &value) in ids.iter().enumerate() {
             let successors = [1, 2, 3].map(|offset| HostID::new(ids[(i + offset) % ids.len()]));
             let predecessor = HostID::new(ids[(i + ids.len() - 1) % ids.len()]);
-            hosts.insert(value, HostState::new(HostID::new(value), successors, predecessor));
+            hosts.insert(
+                value,
+                HostState::new(HostID::new(value), successors, predecessor),
+            );
         }
         hosts.insert(14, HostState::inactive(HostID::new(14)));
         let driver = LocalDriver::new(hosts);
@@ -420,8 +456,12 @@ mod tests {
         for start in ids.map(HostID::new) {
             for key in [4u64, 12, 14, 0, modulus - 1, modulus - 10] {
                 assert_eq!(
-                    router.lookup(start, HostID::new(key)).map(|owner| owner.value),
-                    driver.lookup(start, HostID::new(key)).map(|owner| owner.value),
+                    router
+                        .lookup(start, HostID::new(key))
+                        .map(|owner| owner.value),
+                    driver
+                        .lookup(start, HostID::new(key))
+                        .map(|owner| owner.value),
                 );
             }
         }

@@ -1,6 +1,6 @@
 //! Convergence of first successors and predecessors after membership stabilizes.
 
-use super::{MaintenanceWindow, at_most_k_until_live_succ, SpecExecution, SpecState, SystemAction};
+use super::{at_most_k_until_live_succ, MaintenanceWindow, SpecExecution, SpecState, SystemAction};
 use crate::{
     hosts::{HostAction, HostState, Message, Packet},
     ring::{between, clockwise_order, clockwise_rank, HostID},

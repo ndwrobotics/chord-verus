@@ -1,6 +1,6 @@
 //! Convergence of successor-list tails once the ring's first successors are fixed.
 
-use super::{MaintenanceWindow, at_most_k_until_live_succ, SpecExecution, SpecState};
+use super::{at_most_k_until_live_succ, MaintenanceWindow, SpecExecution, SpecState};
 use crate::{
     hosts::{HostAction, HostState, R},
     ring::HostID,

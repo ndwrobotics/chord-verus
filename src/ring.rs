@@ -2,7 +2,10 @@
 
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::{arithmetic::power2::{pow2, lemma_pow2_strictly_increases}, bits::{lemma_u64_pow2_no_overflow, lemma_u64_shl_is_mul}};
+use vstd::{
+    arithmetic::power2::{lemma_pow2_strictly_increases, pow2},
+    bits::{lemma_u64_pow2_no_overflow, lemma_u64_shl_is_mul},
+};
 
 verus! {
 
@@ -150,7 +153,7 @@ pub(crate) proof fn consecutive_positions_skip_none(start: HostID, candidate: Ho
 
 #[cfg(test)]
 mod tests {
-    use super::{HostID, M, between_exec};
+    use super::{between_exec, HostID, M};
 
     #[test]
     fn equal_arc_endpoints_make_a_full_turn_excluding_the_endpoint() {

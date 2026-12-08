@@ -192,7 +192,8 @@ fn wire_frames_round_trip_and_reject_invalid_positions() {
             src: HostID::new(0),
             dst: candidate,
             msg,
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(usize::from(frame[0]), tag);
         assert_eq!(wire::encode(wire::decode(&frame).unwrap()), Some(frame));
     }
@@ -212,10 +213,19 @@ fn wire_frames_round_trip_and_reject_invalid_positions() {
     invalid = wire::encode(packet).unwrap();
     invalid[0] = u8::MAX;
     assert!(wire::decode(&invalid).is_none());
-    assert!(wire::encode(Packet { msg: Message::LookupRequest { request_id }, ..packet }).is_none());
     assert!(wire::encode(Packet {
-        msg: Message::LookupReply { request_id, successor: candidate }, ..packet
-    }).is_none());
+        msg: Message::LookupRequest { request_id },
+        ..packet
+    })
+    .is_none());
+    assert!(wire::encode(Packet {
+        msg: Message::LookupReply {
+            request_id,
+            successor: candidate
+        },
+        ..packet
+    })
+    .is_none());
 }
 
 #[test]

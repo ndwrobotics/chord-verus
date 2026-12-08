@@ -142,22 +142,30 @@ fn driver_rolls_back_a_successor_timeout_when_the_counter_is_exhausted() {
     assert_eq!(driver.history.len(), 1);
 }
 
-
 #[test]
 fn driver_checks_host_and_system_failure_guards() {
     let mut driver = LocalDriver::bootstrap();
     let [contact, joining] = [0, 5].map(HostID::new);
 
     // Removing a bootstrap member would leave too few principals.
-    assert!(matches!(driver.step(contact, Event::Fail).unwrap(), Outcome::Ignored));
+    assert!(matches!(
+        driver.step(contact, Event::Fail).unwrap(),
+        Outcome::Ignored
+    ));
     assert!(matches!(
         driver.step(joining, Event::Register).unwrap(),
         Outcome::Applied { sent_index: None }
     ));
-    assert!(matches!(driver.step(joining, Event::Register).unwrap(), Outcome::Ignored));
+    assert!(matches!(
+        driver.step(joining, Event::Register).unwrap(),
+        Outcome::Ignored
+    ));
 
     // An inactive registration has no valid successor list for a Fail step.
-    assert!(matches!(driver.step(joining, Event::Fail).unwrap(), Outcome::Ignored));
+    assert!(matches!(
+        driver.step(joining, Event::Fail).unwrap(),
+        Outcome::Ignored
+    ));
     assert!(matches!(
         driver.step(joining, Event::Join { contact }).unwrap(),
         Outcome::Applied { sent_index: None }
@@ -189,14 +197,21 @@ fn driver_rejects_failure_that_strands_a_survivor() {
     ] {
         hosts.insert(
             owner,
-            HostState::new(HostID::new(owner), successors.map(HostID::new), HostID::new(0)),
+            HostState::new(
+                HostID::new(owner),
+                successors.map(HostID::new),
+                HostID::new(0),
+            ),
         );
     }
     let mut driver = LocalDriver::new(hosts);
     let removed = HostID::new(10);
 
     // Five principals would survive, but position zero would lose its only live successor.
-    assert!(matches!(driver.step(removed, Event::Fail).unwrap(), Outcome::Ignored));
+    assert!(matches!(
+        driver.step(removed, Event::Fail).unwrap(),
+        Outcome::Ignored
+    ));
     assert!(driver.hosts[&removed.value].is_live);
     assert!(driver.history.is_empty());
 }
@@ -210,40 +225,72 @@ fn driver_accepts_a_matching_reply_with_a_delayed_snapshot() {
 
     assert!(matches!(
         driver.step(owner, Event::Stabilize).unwrap(),
-        Outcome::Applied { sent_index: Some(0) }
+        Outcome::Applied {
+            sent_index: Some(0)
+        }
     ));
     assert!(matches!(
-        driver.step(successor, Event::Deliver { sent_index: 0 }).unwrap(),
-        Outcome::Applied { sent_index: Some(1) }
+        driver
+            .step(successor, Event::Deliver { sent_index: 0 })
+            .unwrap(),
+        Outcome::Applied {
+            sent_index: Some(1)
+        }
     ));
     assert!(matches!(
         driver.step(successor, Event::Stabilize).unwrap(),
-        Outcome::Applied { sent_index: Some(2) }
+        Outcome::Applied {
+            sent_index: Some(2)
+        }
     ));
     assert!(matches!(
-        driver.step(successor, Event::Timeout { request_id: 0 }).unwrap(),
-        Outcome::Applied { sent_index: Some(3) }
+        driver
+            .step(successor, Event::Timeout { request_id: 0 })
+            .unwrap(),
+        Outcome::Applied {
+            sent_index: Some(3)
+        }
     ));
-    assert_eq!(driver.hosts[&20].successors.map(|id| id.value), [40, 50, 51]);
+    assert_eq!(
+        driver.hosts[&20].successors.map(|id| id.value),
+        [40, 50, 51]
+    );
 
     assert!(matches!(
-        driver.step(owner, Event::Deliver { sent_index: 1 }).unwrap(),
-        Outcome::Applied { sent_index: Some(4) }
+        driver
+            .step(owner, Event::Deliver { sent_index: 1 })
+            .unwrap(),
+        Outcome::Applied {
+            sent_index: Some(4)
+        }
     ));
-    assert_eq!(driver.hosts[&10].successors.map(|id| id.value), [20, 30, 40]);
+    assert_eq!(
+        driver.hosts[&10].successors.map(|id| id.value),
+        [20, 30, 40]
+    );
 }
 
 fn stabilize_and_drain(driver: &mut LocalDriver, member: HostID) {
     let mut outcome = driver.step(member, Event::Stabilize).unwrap();
-    assert!(matches!(outcome, Outcome::Applied { sent_index: Some(_) }));
+    assert!(matches!(
+        outcome,
+        Outcome::Applied {
+            sent_index: Some(_)
+        }
+    ));
     for _ in 0..16 {
-        let Outcome::Applied { sent_index: Some(sent_index) } = outcome else {
+        let Outcome::Applied {
+            sent_index: Some(sent_index),
+        } = outcome
+        else {
             assert!(matches!(outcome, Outcome::Applied { sent_index: None }));
             return;
         };
         let packet = driver.history[sent_index];
         outcome = if driver.hosts[&packet.dst.value].is_live {
-            driver.step(packet.dst, Event::Deliver { sent_index }).unwrap()
+            driver
+                .step(packet.dst, Event::Deliver { sent_index })
+                .unwrap()
         } else {
             let request_id = match packet.msg {
                 Message::StabilizeFromSuccessorReq { request_id }
@@ -251,19 +298,27 @@ fn stabilize_and_drain(driver: &mut LocalDriver, member: HostID) {
                 | Message::RectifyRequest { request_id, .. } => request_id,
                 _ => panic!("expected a query to the departed peer"),
             };
-            driver.step(packet.src, Event::Timeout { request_id }).unwrap()
+            driver
+                .step(packet.src, Event::Timeout { request_id })
+                .unwrap()
         };
     }
     panic!("maintenance exceeded the test scheduler's 16-call budget");
 }
 
 fn assert_ideal_ring(driver: &LocalDriver, ordered_members: &[u64]) {
-    assert_eq!(driver.hosts.values().filter(|host| host.is_live).count(), ordered_members.len());
+    assert_eq!(
+        driver.hosts.values().filter(|host| host.is_live).count(),
+        ordered_members.len()
+    );
     for (i, id) in ordered_members.iter().enumerate() {
         let count = ordered_members.len();
         let host = &driver.hosts[id];
         assert!(host.is_live);
-        assert_eq!(host.predecessor.value, ordered_members[(i + count - 1) % count]);
+        assert_eq!(
+            host.predecessor.value,
+            ordered_members[(i + count - 1) % count]
+        );
         assert_eq!(
             host.successors.map(|successor| successor.value),
             [1, 2, 3].map(|offset| ordered_members[(i + offset) % count]),
@@ -331,20 +386,30 @@ fn equal_call_rates_can_leave_a_requested_packet_unserved() {
     for member in members {
         assert!(matches!(
             driver.step(member, Event::Stabilize).unwrap(),
-            Outcome::Applied { sent_index: Some(_) }
+            Outcome::Applied {
+                sent_index: Some(_)
+            }
         ));
     }
     for _ in 0..10 {
         for member in members {
-            assert!(matches!(driver.step(member, Event::Stabilize).unwrap(), Outcome::Ignored));
             assert!(matches!(
-                driver.step(member, Event::Timeout { request_id: 0 }).unwrap(),
+                driver.step(member, Event::Stabilize).unwrap(),
+                Outcome::Ignored
+            ));
+            assert!(matches!(
+                driver
+                    .step(member, Event::Timeout { request_id: 0 })
+                    .unwrap(),
                 Outcome::Ignored
             ));
         }
     }
     assert_eq!(driver.history.len(), members.len());
-    assert!(driver.hosts.values().all(|host| host.pending_request.is_some()));
+    assert!(driver
+        .hosts
+        .values()
+        .all(|host| host.pending_request.is_some()));
 }
 
 #[test]
@@ -360,14 +425,20 @@ fn late_first_notification_from_departed_sender_can_break_an_ideal_ring() {
         (departing, Event::Stabilize),
         (recipient, Event::Deliver { sent_index: 0 }),
         (departing, Event::Deliver { sent_index: 1 }),
-    ].into_iter().enumerate() {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(matches!(
             driver.step(id, event).unwrap(),
             Outcome::Applied { sent_index: Some(sent) } if sent == index
         ));
     }
     let old_notify = 2;
-    assert!(matches!(driver.history[old_notify].msg, Message::RectifyTrigger { .. }));
+    assert!(matches!(
+        driver.history[old_notify].msg,
+        Message::RectifyTrigger { .. }
+    ));
     assert!(matches!(
         driver.step(departing, Event::Fail).unwrap(),
         Outcome::Applied { sent_index: None }
@@ -382,7 +453,11 @@ fn late_first_notification_from_departed_sender_can_break_an_ideal_ring() {
     assert_ideal_ring(&driver, &remaining);
 
     let first = driver.history.len();
-    for (id, sent_index) in [(recipient, old_notify), (contact, first), (recipient, first + 1)] {
+    for (id, sent_index) in [
+        (recipient, old_notify),
+        (contact, first),
+        (recipient, first + 1),
+    ] {
         assert!(matches!(
             driver.step(id, Event::Deliver { sent_index }).unwrap(),
             Outcome::Applied { .. }
@@ -437,9 +512,17 @@ fn lookup_on_a_singleton_ring() {
     let mut driver = LocalDriver::new(HashMap::from([(member.value, host)]));
 
     for key in [0, 10, 20].map(HostID::new) {
-        assert_eq!(driver.lookup(member, key).map(|id| id.value), Some(member.value));
+        assert_eq!(
+            driver.lookup(member, key).map(|id| id.value),
+            Some(member.value)
+        );
         let request = sent_index(driver.step(member, Event::Lookup { start: member, key }));
-        let reply = sent_index(driver.step(member, Event::Deliver { sent_index: request }));
+        let reply = sent_index(driver.step(
+            member,
+            Event::Deliver {
+                sent_index: request,
+            },
+        ));
         assert!(matches!(
             driver.step(member, Event::Deliver { sent_index: reply }),
             Ok(Outcome::Applied { sent_index: None })
@@ -452,7 +535,9 @@ fn lookup_on_a_singleton_ring() {
 
 fn sent_index(result: Result<Outcome, CounterExhausted>) -> usize {
     match result.unwrap() {
-        Outcome::Applied { sent_index: Some(index) } => index,
+        Outcome::Applied {
+            sent_index: Some(index),
+        } => index,
         other => panic!("expected a send, got {other:?}"),
     }
 }
@@ -465,22 +550,45 @@ fn host_lookup_follows_packets_and_discards_replayed_replies() {
     let key = HostID::new(5);
     sent_index(driver.step(requester, Event::Stabilize));
     let mut request = sent_index(driver.step(requester, Event::Lookup { start, key }));
-    assert!(matches!(driver.step(requester, Event::Lookup { start, key }), Ok(Outcome::Ignored)));
+    assert!(matches!(
+        driver.step(requester, Event::Lookup { start, key }),
+        Ok(Outcome::Ignored)
+    ));
 
     for (round, peer) in [10, 20, 30, 0].into_iter().enumerate() {
         let query = driver.history[request];
         assert_eq!(query.dst.value, peer);
-        assert!(matches!(query.msg, Message::LookupRequest { request_id } if request_id == round as u64));
-        let reply = sent_index(driver.step(query.dst, Event::Deliver { sent_index: request }));
-        let obsolete_reply = sent_index(driver.step(query.dst, Event::Deliver { sent_index: request }));
+        assert!(
+            matches!(query.msg, Message::LookupRequest { request_id } if request_id == round as u64)
+        );
+        let reply = sent_index(driver.step(
+            query.dst,
+            Event::Deliver {
+                sent_index: request,
+            },
+        ));
+        let obsolete_reply = sent_index(driver.step(
+            query.dst,
+            Event::Deliver {
+                sent_index: request,
+            },
+        ));
         let received = driver.step(requester, Event::Deliver { sent_index: reply });
         if round < 3 {
             request = sent_index(received);
         } else {
-            assert!(matches!(received, Ok(Outcome::Applied { sent_index: None })));
+            assert!(matches!(
+                received,
+                Ok(Outcome::Applied { sent_index: None })
+            ));
         }
         assert!(matches!(
-            driver.step(requester, Event::Deliver { sent_index: obsolete_reply }),
+            driver.step(
+                requester,
+                Event::Deliver {
+                    sent_index: obsolete_reply
+                }
+            ),
             Ok(Outcome::Discarded(DiscardReason::StaleReply))
         ));
     }
@@ -489,7 +597,8 @@ fn host_lookup_follows_packets_and_discards_replayed_replies() {
         driver.lookup_status(requester), Some(LookupStatus::Found(owner)) if owner.value == 10
     ));
     assert!(matches!(
-        host.pending_request, Some((_, Message::StabilizeFromSuccessorReq { request_id: 0 }))
+        host.pending_request,
+        Some((_, Message::StabilizeFromSuccessorReq { request_id: 0 }))
     ));
     assert_eq!(host.next_request_id, 1);
     assert_eq!(host.next_lookup_id, 4);
@@ -500,16 +609,25 @@ fn host_lookup_timeout_ignores_old_timers_and_replies() {
     let mut driver = LocalDriver::bootstrap();
     let [requester, start, key] = [0, 30, 0].map(HostID::new);
     let request = sent_index(driver.step(requester, Event::Lookup { start, key }));
-    let reply = sent_index(driver.step(start, Event::Deliver { sent_index: request }));
+    let reply = sent_index(driver.step(
+        start,
+        Event::Deliver {
+            sent_index: request,
+        },
+    ));
     assert!(matches!(
         driver.step(requester, Event::LookupTimeout { request_id: 0 }),
         Ok(Outcome::Applied { sent_index: None })
     ));
-    assert!(matches!(driver.lookup_status(requester), Some(LookupStatus::Incomplete)));
+    assert!(matches!(
+        driver.lookup_status(requester),
+        Some(LookupStatus::Incomplete)
+    ));
 
     let fresh = sent_index(driver.step(requester, Event::Lookup { start, key }));
     assert!(matches!(
-        driver.step(requester, Event::LookupTimeout { request_id: 0 }), Ok(Outcome::Ignored)
+        driver.step(requester, Event::LookupTimeout { request_id: 0 }),
+        Ok(Outcome::Ignored)
     ));
     assert!(matches!(
         driver.step(requester, Event::Deliver { sent_index: reply }),
@@ -517,7 +635,12 @@ fn host_lookup_timeout_ignores_old_timers_and_replies() {
     ));
     let fresh_reply = sent_index(driver.step(start, Event::Deliver { sent_index: fresh }));
     assert!(matches!(
-        driver.step(requester, Event::Deliver { sent_index: fresh_reply }),
+        driver.step(
+            requester,
+            Event::Deliver {
+                sent_index: fresh_reply
+            }
+        ),
         Ok(Outcome::Applied { sent_index: None })
     ));
     assert!(matches!(
@@ -532,11 +655,19 @@ fn host_lookup_stops_at_the_hop_budget() {
     let mut driver = LocalDriver::new(HashMap::from([(member.value, host)]));
 
     let request = sent_index(driver.step(member, Event::Lookup { start: member, key }));
-    let reply = sent_index(driver.step(member, Event::Deliver { sent_index: request }));
+    let reply = sent_index(driver.step(
+        member,
+        Event::Deliver {
+            sent_index: request,
+        },
+    ));
     assert!(matches!(
         driver.step(member, Event::Deliver { sent_index: reply }),
         Ok(Outcome::Applied { sent_index: None })
     ));
-    assert!(matches!(driver.lookup_status(member), Some(LookupStatus::Incomplete)));
+    assert!(matches!(
+        driver.lookup_status(member),
+        Some(LookupStatus::Incomplete)
+    ));
     assert_eq!(driver.history.len(), 2);
 }
