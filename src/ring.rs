@@ -1,6 +1,8 @@
 //! Positions and clockwise ordering on the identifier ring.
 
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::{arithmetic::power2::{pow2, lemma_pow2_strictly_increases}, bits::{lemma_u64_pow2_no_overflow, lemma_u64_shl_is_mul}};
 
 verus! {
 
@@ -44,6 +46,26 @@ impl HostID {
             vstd::arithmetic::div_mod::lemma_mod_bound(self.value as int, modulus as int);
         }
         Self::new(reduced + 1)
+    }
+
+    /// Zero-based Chord finger start, reduced modulo the identifier space.
+    pub(crate) open spec fn finger_start(self, index: nat) -> Self {
+        Self { value: ((self.value as int + pow2(index) as int) % ((1u64 << M) as int)) as u64 }
+    }
+
+    pub(crate) fn finger_start_exec(self, index: u64) -> (start: Self)
+        requires index < M,
+        ensures start == self.finger_start(index as nat),
+    {
+        proof {
+            use_type_invariant(self);
+            assert((1u64 << M) == 0x8000_0000_0000_0000u64) by (bit_vector);
+            lemma_u64_pow2_no_overflow(M as nat);
+            lemma_u64_shl_is_mul(1, M);
+            lemma_pow2_strictly_increases(index as nat, M as nat);
+            lemma_u64_shl_is_mul(1, index);
+        }
+        Self::new(self.value + (1u64 << index))
     }
 
     pub fn new(value: u64) -> (out: Self)

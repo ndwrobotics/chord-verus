@@ -16,6 +16,8 @@ use crate::{
 use std::collections::HashMap;
 use vstd::prelude::*;
 
+mod routing;
+
 #[cfg(test)]
 mod tests;
 
@@ -109,6 +111,7 @@ impl LocalDriver {
         ensures
             driver.model().init(),
             driver.model().is_ideal(),
+            driver.has_valid_registered_keys(),
             driver.actions().len() == 0,
             driver.valid_provenance(),
             driver.valid_trace(),
