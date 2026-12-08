@@ -1,6 +1,6 @@
 use super::{SpecExecution, SpecState, SystemAction};
 use crate::{
-    hosts::{Packet, R},
+    hosts::{HostAction, Packet, R},
     ring::{between, clockwise_order, consecutive_positions_skip_none, HostID},
 };
 use vstd::{prelude::*, set_lib::lemma_len_subset};
@@ -30,6 +30,13 @@ impl SpecState {
 
     pub(crate) closed spec fn live_hosts_well_formed(self) -> bool {
         forall |id: HostID| #[trigger] self.is_member(id) ==> self.live_host_well_formed(id)
+    }
+
+    /// Every registered host stores its own well-formed identifier. Registration
+    /// checks the positions, and no transition rewrites a stored identifier.
+    pub(crate) open spec fn host_ids_well_formed(self) -> bool {
+        forall |id: HostID| #[trigger] self.host_states.contains_key(id)
+            ==> self.host_states.index(id).id() == id && id.well_formed()
     }
 
     pub(super) proof fn well_formed_hosts_have_fixed_successor_lengths(self)
@@ -175,6 +182,229 @@ impl SpecState {
         }
     }
 
+    pub(super) proof fn init_establishes_host_ids_well_formed(self)
+        requires self.init(),
+        ensures self.host_ids_well_formed(),
+    {
+        assert forall |id: HostID| #[trigger] self.host_states.contains_key(id)
+            implies self.host_states.index(id).id() == id && id.well_formed() by {
+            self.host_states.index(id).valid_id_and_successors();
+        }
+    }
+
+    /// Every transition keeps each registered host's stored identifier.
+    pub(super) proof fn step_preserves_host_ids_well_formed(self, prev: Self, label: SystemAction)
+        requires
+            prev.host_ids_well_formed(),
+            self.next_with_action(prev, label),
+        ensures self.host_ids_well_formed(),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+
+        match label {
+            SystemAction::Stutter => {}
+            SystemAction::Register { id } => {
+                let new_host = self.host_states.index(id);
+                assert(self.host_states == prev.host_states.insert(id, new_host));
+                assert(new_host.id() == id);
+                new_host.valid_id_and_successors();
+                assert forall |key: HostID| #[trigger] self.host_states.contains_key(key)
+                    implies self.host_states.index(key).id() == key && key.well_formed() by {
+                    if key != id {
+                        assert(prev.host_states.contains_key(key));
+                        assert(prev.host_states.index(key) == self.host_states.index(key));
+                    }
+                };
+            }
+            SystemAction::Host { id, .. } => {
+                let new_host = self.host_states.index(id);
+                assert(self.host_states == prev.host_states.insert(id, new_host));
+                assert(new_host.id() == id);
+                assert(prev.host_states.contains_key(id));
+                assert(prev.host_states.index(id).id() == id);
+                assert(id.well_formed());
+                assert forall |key: HostID| #[trigger] self.host_states.contains_key(key)
+                    implies self.host_states.index(key).id() == key && key.well_formed() by {
+                    if key != id {
+                        assert(prev.host_states.contains_key(key));
+                        assert(prev.host_states.index(key) == self.host_states.index(key));
+                    }
+                };
+            }
+        }
+    }
+
+    /// A live member never lists its own position as first successor: the
+    /// principal threshold supplies a principal that a self-edge would skip.
+    proof fn successor_head_is_not_member(self, member: HostID)
+        requires
+            self.invariant(),
+            self.live_hosts_well_formed(),
+            self.is_member(member),
+        ensures self.host_states.index(member).successors()[0] != member,
+    {
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let principal = self.principal_outside(set![member]);
+        assert(self.is_principal(principal));
+        assert(principal != member);
+        let extended = self.extended_successor_list(member);
+        assert(extended[0] == member);
+        assert(extended[1] == self.host_states.index(member).successors()[0]);
+        assert(extended.len() == R + 1);
+        self.principal_not_skipped(member, principal, 0);
+    }
+
+    /// A step that activates an inactive host is that host's join.
+    proof fn membership_increase_is_join(self, prev: Self, label: SystemAction)
+        -> (result: (HostID, HostID))
+        requires
+            self.next_with_action(prev, label),
+            exists |member: HostID| !prev.is_member(member) && #[trigger] self.is_member(member),
+        ensures
+            ({
+                let (id, contact) = result;
+                &&& !prev.is_member(id)
+                &&& self.is_member(id)
+                &&& prev.is_member(contact)
+                &&& prev.host_states.contains_key(id)
+                &&& self.host_states.index(id).id() == id
+                &&& self.host_states.index(id).successors()
+                    == prev.host_states.index(contact).successors()
+                &&& self.host_states.index(id).pending_request.is_none()
+                &&& self.host_states == prev.host_states.insert(id, self.host_states.index(id))
+                &&& between(contact, id, prev.host_states.index(contact).successors()[0])
+            }),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+
+        let member = choose |member: HostID|
+            !prev.is_member(member) && #[trigger] self.is_member(member);
+        match label {
+            SystemAction::Stutter => {
+                assert(self == prev);
+                assert(false);
+                (member, member)
+            }
+            SystemAction::Register { id } => {
+                let new_host = self.host_states.index(id);
+                assert(self.host_states == prev.host_states.insert(id, new_host));
+                assert(new_host.id() == id);
+                new_host.registration_is_inactive();
+                assert(member == id) by {
+                    if member != id {
+                        assert(prev.host_states.contains_key(member));
+                        assert(prev.host_states.index(member) == self.host_states.index(member));
+                        assert(prev.is_member(member));
+                    }
+                }
+                assert(!self.is_member(id));
+                assert(false);
+                (id, id)
+            }
+            SystemAction::Host { id, action, sent, .. } => {
+                let old_host = prev.host_states.index(id);
+                let new_host = self.host_states.index(id);
+                assert(self.host_states == prev.host_states.insert(id, new_host));
+                assert(new_host.id() == id);
+                assert(prev.host_states.contains_key(id));
+                assert(member == id) by {
+                    if member != id {
+                        assert(prev.host_states.contains_key(member));
+                        assert(prev.host_states.index(member) == self.host_states.index(member));
+                        assert(prev.is_member(member));
+                    }
+                }
+                assert(!old_host.is_live());
+                assert(new_host.is_live());
+                assert(new_host.step_with_action(&old_host, prev.host_states, action, sent));
+                new_host.inactive_step_is_join(&old_host, prev.host_states, action, sent);
+                let contact = match action {
+                    HostAction::Join { contact } => contact,
+                    _ => {
+                        assert(false);
+                        HostID::from_raw(0)
+                    }
+                };
+                assert(action == HostAction::Join { contact });
+                new_host.join_installs_contact_list(&old_host, prev.host_states, contact);
+                (id, contact)
+            }
+        }
+    }
+
+    /// A join copies a live contact's list, which keeps a live successor and
+    /// skips no principal of the pre-state, so Zave's invariant survives.
+    pub(super) proof fn join_preserves_invariant(self, prev: Self, label: SystemAction)
+        requires
+            prev.invariant(),
+            prev.live_hosts_well_formed(),
+            prev.host_ids_well_formed(),
+            self.next_with_action(prev, label),
+            exists |member: HostID| !prev.is_member(member) && #[trigger] self.is_member(member),
+        ensures
+            self.invariant(),
+            self.live_hosts_well_formed(),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::seq::group_seq_axioms;
+
+        let (id, contact) = self.membership_increase_is_join(prev, label);
+        let new_host = self.host_states.index(id);
+        let successors = prev.host_states.index(contact).successors();
+        assert(prev.live_host_well_formed(contact));
+        assert(new_host.successors() == successors);
+        assert(successors.len() == R);
+        prev.successor_head_is_not_member(contact);
+        assert(prev.host_states.index(contact).successors()[0] != contact);
+        assert(new_host.pending_request.is_none());
+        new_host.idle_has_closer_pending_stabilization();
+        assert(id.well_formed());
+        assert forall |i: int| 0 <= i < successors.len()
+            implies (#[trigger] successors[i]).well_formed() by {};
+        assert(self.live_host_well_formed(id));
+
+        assert forall |other: HostID| #[trigger] prev.is_member(other)
+            implies self.is_member(other) by {
+            assert(other != id);
+            assert(prev.host_states.contains_key(other));
+            assert(self.host_states.contains_key(other));
+            assert(self.host_states.index(other) == prev.host_states.index(other));
+        };
+        let live = choose |successor: HostID|
+            #[trigger] successors.contains(successor) && prev.is_member(successor);
+        assert(self.is_member(live));
+        assert(self.has_live_successor(id));
+
+        let extended = self.extended_successor_list(id);
+        let copied = prev.extended_successor_list(contact);
+        assert(extended.len() == copied.len());
+        assert forall |principal: HostID, i: int|
+            prev.is_principal(principal) && 0 <= i && i + 1 < extended.len()
+            implies !(#[trigger] between(extended[i], principal, extended[i + 1])) by {
+            prev.principal_not_skipped(contact, principal, i);
+            if i == 0 {
+                assert(copied[0] == contact);
+                assert(copied[1] == successors[0]);
+                assert(!between(contact, principal, successors[0]));
+            } else {
+                assert(extended[i] == copied[i]);
+            }
+            assert(extended[i + 1] == copied[i + 1]);
+        };
+
+        assert forall |other: HostID| other != id && #[trigger] self.is_member(other)
+            implies prev.is_member(other) by {
+            assert(self.host_states.contains_key(other));
+            assert(prev.host_states.contains_key(other));
+            assert(self.host_states.index(other) == prev.host_states.index(other));
+        };
+        assert forall |other: HostID| other != id && #[trigger] self.is_member(other)
+            implies self.host_states.index(other) == prev.host_states.index(other) by {};
+        self.preserve_invariant_with_added_member_or_updated_list(prev, id);
+    }
+
+
     pub(super) proof fn non_join_step_preserves_invariant(self, prev: Self)
         requires
             prev.invariant(),
@@ -194,7 +424,7 @@ impl SpecState {
             SystemAction::Stutter => return,
             SystemAction::Register { id } => {
                 self.host_states.index(id).registration_is_inactive();
-                self.preserve_invariant_with_same_members(prev, id);
+                self.preserve_invariant_with_added_member_or_updated_list(prev, id);
                 return;
             },
             SystemAction::Host { id, action, sent, .. } => (id, action, sent),
@@ -231,28 +461,33 @@ impl SpecState {
                     }
                 }
             }
-            self.preserve_invariant_with_same_members(prev, id);
+            self.preserve_invariant_with_added_member_or_updated_list(prev, id);
         }
     }
 
     /// Transfer the old principals and live-successor witnesses after changing
-    /// at most one member's list.
-    proof fn preserve_invariant_with_same_members(self, prev: Self, changed: HostID)
+    /// at most one member's list or adding one live member.
+    proof fn preserve_invariant_with_added_member_or_updated_list(self, prev: Self, changed: HostID)
         requires
             prev.invariant(),
             prev.live_hosts_well_formed(),
-            forall |id: HostID| #[trigger] self.is_member(id) == prev.is_member(id),
+            forall |id: HostID| #[trigger] prev.is_member(id) ==> self.is_member(id),
+            forall |id: HostID| id != changed && #[trigger] self.is_member(id) ==> prev.is_member(id),
             forall |id: HostID| id != changed && #[trigger] self.is_member(id)
                 ==> self.host_states.index(id) == prev.host_states.index(id),
             self.is_member(changed) ==> self.live_host_well_formed(changed),
             self.is_member(changed)
-                && self.host_states.index(changed).successors() != prev.host_states.index(changed).successors()
+                && (!prev.is_member(changed)
+                    || self.host_states.index(changed).successors()
+                        != prev.host_states.index(changed).successors())
                 ==> self.has_live_successor(changed) && self.preserves_principals_in_list(prev, changed),
         ensures self.invariant(), self.live_hosts_well_formed(),
     {
         assert forall |id: HostID| #[trigger] self.is_member(id)
             implies self.has_live_successor(id) by {
-            if id != changed || self.host_states.index(id).successors() == prev.host_states.index(id).successors() {
+            if id != changed || (prev.is_member(id)
+                && self.host_states.index(id).successors()
+                    == prev.host_states.index(id).successors()) {
                 let successors = prev.host_states.index(id).successors();
                 let witness = choose |s: HostID| successors.contains(s) && prev.is_member(s);
                 assert(self.is_member(witness));
@@ -270,11 +505,14 @@ impl SpecState {
     proof fn preserve_principal_count(self, prev: Self, changed: HostID)
         requires
             prev.sufficient_principals(),
-            forall |id: HostID| #[trigger] self.is_member(id) == prev.is_member(id),
+            forall |id: HostID| #[trigger] prev.is_member(id) ==> self.is_member(id),
+            forall |id: HostID| id != changed && #[trigger] self.is_member(id) ==> prev.is_member(id),
             forall |id: HostID| id != changed && #[trigger] self.is_member(id)
                 ==> self.host_states.index(id) == prev.host_states.index(id),
             self.is_member(changed)
-                && self.host_states.index(changed).successors() != prev.host_states.index(changed).successors()
+                && (!prev.is_member(changed)
+                    || self.host_states.index(changed).successors()
+                        != prev.host_states.index(changed).successors())
                 ==> self.preserves_principals_in_list(prev, changed),
         ensures self.sufficient_principals(),
     {
@@ -292,11 +530,13 @@ impl SpecState {
         requires
             prev.is_principal(principal),
             self.is_member(principal),
-            forall |id: HostID| #[trigger] self.is_member(id) ==> prev.is_member(id),
+            forall |id: HostID| id != changed && #[trigger] self.is_member(id) ==> prev.is_member(id),
             forall |id: HostID| id != changed && #[trigger] self.is_member(id)
                 ==> self.host_states.index(id) == prev.host_states.index(id),
             self.is_member(changed)
-                && self.host_states.index(changed).successors() != prev.host_states.index(changed).successors()
+                && (!prev.is_member(changed)
+                    || self.host_states.index(changed).successors()
+                        != prev.host_states.index(changed).successors())
                 ==> self.preserves_principals_in_list(prev, changed),
         ensures self.is_principal(principal),
     {
@@ -308,7 +548,9 @@ impl SpecState {
             let extended = self.extended_successor_list(id);
             assert forall |i: int| 0 <= i && i + 1 < extended.len()
                 implies !(#[trigger] between(extended[i], principal, extended[i + 1])) by {
-                if id != changed || self.host_states.index(id).successors() == prev.host_states.index(id).successors() {
+                if id != changed || (prev.is_member(id)
+                    && self.host_states.index(id).successors()
+                        == prev.host_states.index(id).successors()) {
                     assert(self.extended_successor_list(id) == prev.extended_successor_list(id));
                     prev.principal_not_skipped(id, principal, i);
                 }
@@ -441,24 +683,11 @@ impl SpecExecution {
         )
     }
 
-    /// A remaining proof obligation for the join transition.
-    pub(crate) open spec fn join_preserves_at(self, t: nat) -> bool {
-        self.is_join(t) && self.trace(t).invariant() && self.trace(t).live_hosts_well_formed()
-            ==> self.trace(t + 1).invariant() && self.trace(t + 1).live_hosts_well_formed()
-    }
-
-    /// Joins preserve the invariant and well-formedness. Other edges satisfy
-    /// the checked non-join transition relation for current replies.
+    /// Every non-join edge satisfies the checked transition relation for current
+    /// replies. Joins are discharged separately, so no join premise remains.
     pub(crate) closed spec fn invariant_preservation_assumptions(self) -> bool {
-        forall |t: nat| {
-            let before = self.trace(t);
-            let after = self.trace(t + 1);
-            if #[trigger] self.is_join(t) {
-                self.join_preserves_at(t)
-            } else {
-                after.next_non_join_with_current_replies(before)
-            }
-        }
+        forall |t: nat| !#[trigger] self.is_join(t)
+            ==> self.trace(t + 1).next_non_join_with_current_replies(self.trace(t))
     }
 
     pub(crate) proof fn establish_preservation_without_joins(self)
@@ -468,7 +697,6 @@ impl SpecExecution {
             forall |t: nat| !#[trigger] self.is_join(t),
         ensures self.invariant_preservation_assumptions(),
     {
-        assert forall |t: nat| #[trigger] self.join_preserves_at(t) by {};
         self.establish_preservation();
     }
 
@@ -476,7 +704,6 @@ impl SpecExecution {
         requires
             self.is_valid(),
             self.list_changing_replies_are_current(),
-            forall |t: nat| #[trigger] self.join_preserves_at(t),
         ensures self.invariant_preservation_assumptions(),
     {
         assert forall |t: nat| !#[trigger] self.is_join(t)
@@ -510,17 +737,25 @@ impl SpecExecution {
         ensures
             self.trace(t).invariant(),
             self.trace(t).live_hosts_well_formed(),
+            self.trace(t).host_ids_well_formed(),
             self.trace(t).fixed_successor_lengths(),
         decreases t,
     {
         if t == 0 {
             self.trace(0).init_establishes_invariant();
+            self.trace(0).init_establishes_host_ids_well_formed();
         } else {
             let prev = (t - 1) as nat;
             self.invariant_holds_at(prev);
-            if !self.is_join(prev) {
+            let label = (self.actions)(prev);
+            assert(self.valid_step_at(prev));
+            assert(self.trace(t).next_with_action(self.trace(prev), label));
+            if self.is_join(prev) {
+                self.trace(t).join_preserves_invariant(self.trace(prev), label);
+            } else {
                 self.trace(t).non_join_step_preserves_invariant(self.trace(prev));
             }
+            self.trace(t).step_preserves_host_ids_well_formed(self.trace(prev), label);
         }
         self.trace(t).well_formed_hosts_have_fixed_successor_lengths();
     }

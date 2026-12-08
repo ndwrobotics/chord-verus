@@ -45,8 +45,8 @@ A Verus model of Chord ring maintenance, written in Rust.
   `AtMostOneRing`, `OrderedRing`, and `ConnectedAppendages`.
   [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
 - Verus checks initialization from `SpecState::init` and preservation for
-  non-join steps when list-changing stabilization replies carry the current
-  successor list of a live peer. Preservation for joins and unrestricted
+  joins, rejoins, and non-join steps whose list-changing stabilization replies
+  carry the current successor list of a live peer. Preservation for unrestricted
   stabilization replies remains open. [Preservation proof](src/system/preservation.rs) ·
   [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
 - Verus checks that rectification installs only live predecessors once
@@ -58,8 +58,7 @@ A Verus model of Chord ring maintenance, written in Rust.
   successors and predecessors, and then correct successor-list tails.
   [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
 - Verus checks that each recorded LocalDriver snapshot satisfies Zave's
-  invariant and six corollaries when joins preserve the invariant and
-  list-changing replies are current. It also checks that stable traces with
+  invariant and six corollaries when list-changing replies are current. It also checks that stable traces with
   a host maintenance budget of `H` calls and scheduling skew `S` reach
   ideality within `(8N² + 12) × N × S × H` driver calls. The liveness
   theorem applies through the end of a recorded run that meets the deadline.

@@ -91,13 +91,12 @@ impl LocalDriver {
 
     pub(crate) open spec fn trace_preserves_ring(&self) -> bool {
         let prefix = self.execution().protocol_view();
-        (forall |t: nat| t < self.actions().len() ==> #[trigger] prefix.join_preserves_at(t))
-            && (forall |t: nat| t < self.actions().len() ==> prefix.trace(t + 1)
-                .list_changing_reply_is_current(prefix.trace(t), #[trigger] (prefix.actions)(t)))
+        forall |t: nat| t < self.actions().len() ==> prefix.trace(t + 1)
+            .list_changing_reply_is_current(prefix.trace(t), #[trigger] (prefix.actions)(t))
     }
 
     /// Every recorded snapshot satisfies Zave's invariant and its six corollaries
-    /// if joins preserve the invariant and list-changing replies are current.
+    /// when list-changing replies are current.
     pub(crate) proof fn refine_with_invariant(&self) -> (execution: SpecExecution)
         requires
             self.valid_trace(), self.execution().starts_from_bootstrap(), self.trace_preserves_ring(),
@@ -164,17 +163,6 @@ impl LocalDriver {
                     assert(prefix.trace(t + 1).list_changing_reply_is_current(prefix.trace(t), (prefix.actions)(t)));
                 }
             };
-        };
-        assert forall |t: nat| #[trigger] execution.join_preserves_at(t) by {
-            if t < end {
-                assert(prefix.join_preserves_at(t));
-                assert(execution.trace(t) == prefix.trace(t));
-                assert(execution.trace(t + 1) == prefix.trace(t + 1));
-                assert(prefix.is_join(t) == execution.is_join(t));
-            } else {
-                assert(execution.trace(t) == execution.trace(t + 1));
-                assert(!execution.is_join(t));
-            }
         };
         execution.establish_preservation();
     }
