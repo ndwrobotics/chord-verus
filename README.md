@@ -81,6 +81,11 @@ A Verus model of Chord ring maintenance, written in Rust.
   list-changing stabilization replies carry a live sender's current list.
   Loopback tests exercise the transport and local event loop.
   [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
+- Verus checks the bounded lookup against an ideal snapshot and the in-memory
+  host transitions for lookup requests, replies, and timeouts. For a completed
+  message lookup, the ownership proof uses an ideal ring at the final reply's
+  send and the same live membership at completion.
+  [Lookup proofs](src/system/routing.rs) · [Host lookup transitions](src/implementation/routing.rs)
 
 See [TODO.md](TODO.md) for tracked model gaps.
 

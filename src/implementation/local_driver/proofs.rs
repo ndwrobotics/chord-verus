@@ -36,6 +36,11 @@ impl Event {
                 SystemAction::Host { id: actor, action, received_from, .. } =>
                     actor == id && match self {
                         Self::Stabilize => action is StartStabilize && received_from.is_none(),
+                        Self::Lookup { start, key } => received_from.is_none()
+                            && (action matches HostAction::StartLookup { start: from, key: target, .. }
+                                && from == start && target == key),
+                        Self::LookupTimeout { request_id } => received_from.is_none()
+                            && action == (HostAction::LookupTimeout { request_id: request_id as nat }),
                         Self::Timeout { .. } => action is Timeout && received_from.is_none(),
                         Self::Deliver { sent_index } => (sent_index as nat) < history.len()
                             && action == (HostAction::HandlePacket { packet: history[sent_index as int].model() })
@@ -323,6 +328,8 @@ impl LocalDriver {
         } else {
             match event {
                 Event::Stabilize => host.stabilize_from_successor_req(),
+                Event::Lookup { start, key } => host.begin_lookup(start, key, self.snapshot().hosts.len()),
+                Event::LookupTimeout { request_id } => host.lookup_timeout(request_id as nat),
                 Event::Timeout { request_id } => timer_transition(host, states, request_id),
                 Event::Deliver { sent_index } if sent_index < self.sent_packets().len() =>
                     packet_transition(host, self.sent_packets()[sent_index as int].model()),
@@ -365,7 +372,8 @@ impl LocalDriver {
             result matches Ok(Outcome::Discarded(actual)) && actual == reason
         } else {
             match before.transition(id, event) {
-                Some((next, _)) if !(event is Fail) && next.next_request_id > u64::MAX => result is Err,
+                Some((next, _)) if !(event is Fail)
+                    && (next.next_request_id > u64::MAX || next.next_lookup_id > u64::MAX) => result is Err,
                 Some((next, sent)) =>
                     self.model().host_states == before.model().host_states.insert(id, next)
                         && match result {

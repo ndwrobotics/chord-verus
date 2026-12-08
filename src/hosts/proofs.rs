@@ -385,6 +385,8 @@ proof fn join_uses_live_pre_state_contact() {
         predecessor: third,
         pending_request: None,
         next_request_id: 4,
+        lookup: super::LookupStatus::Idle,
+        next_lookup_id: 0,
         handled_rectify_triggers: Set::empty(),
     };
     let contact_state = HostState {
@@ -433,6 +435,8 @@ proof fn successor_timeout_retries_across_wraparound() {
         predecessor: last,
         pending_request: None,
         next_request_id: 0,
+        lookup: super::LookupStatus::Idle,
+        next_lookup_id: 0,
         handled_rectify_triggers: Set::empty(),
     };
     let first_host = HostState { id: first, ..host };
@@ -475,6 +479,8 @@ proof fn stabilize_from_successor_across_wraparound() {
         predecessor: last,
         pending_request: None,
         next_request_id: 0,
+        lookup: super::LookupStatus::Idle,
+        next_lookup_id: 0,
         handled_rectify_triggers: Set::empty(),
     };
     let successor = HostState {
@@ -484,6 +490,8 @@ proof fn stabilize_from_successor_across_wraparound() {
         predecessor: candidate,
         pending_request: None,
         next_request_id: 0,
+        lookup: super::LookupStatus::Idle,
+        next_lookup_id: 0,
         handled_rectify_triggers: Set::empty(),
     };
 

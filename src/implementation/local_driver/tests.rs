@@ -1,6 +1,6 @@
 use super::{Event, LocalDriver, Outcome};
 use crate::{
-    implementation::{CounterExhausted, DiscardReason, HostState, Message},
+    implementation::{CounterExhausted, DiscardReason, HostState, LookupStatus, Message},
     ring::HostID,
 };
 use std::collections::HashMap;
@@ -371,4 +371,153 @@ fn late_first_notification_from_departed_sender_can_break_an_ideal_ring() {
     }
     assert_eq!(driver.hosts[&10].predecessor.value, departing.value);
     assert!(!driver.hosts[&departing.value].is_live);
+}
+
+#[test]
+fn lookup_from_every_member_on_a_non_bootstrap_ring() {
+    let modulus = 1u64 << crate::ring::M;
+    let ids = [4, 11, 25, 84, modulus - 10];
+    let mut hosts = HashMap::new();
+    for (i, &value) in ids.iter().enumerate() {
+        let successors = [1, 2, 3].map(|offset| HostID::new(ids[(i + offset) % ids.len()]));
+        let predecessor = HostID::new(ids[(i + ids.len() - 1) % ids.len()]);
+        hosts.insert(
+            value,
+            HostState::new(HostID::new(value), successors, predecessor),
+        );
+    }
+    hosts.insert(14, HostState::inactive(HostID::new(14)));
+    let driver = LocalDriver::new(hosts);
+
+    for start in ids.map(HostID::new) {
+        for (key, expected) in [
+            (4, 4),                       // Exact hit.
+            (84, 84),                     // Exact hit after multiple hops from some starts.
+            (12, 25),                     // Strictly between adjacent members.
+            (14, 25),                     // Inactive position.
+            (0, 4),                       // Wraparound, low side.
+            (modulus - 1, 4),             // Wraparound, high side.
+            (modulus - 10, modulus - 10), // Exact hit near the top of the ring.
+        ] {
+            assert_eq!(
+                driver.lookup(start, HostID::new(key)).map(|id| id.value),
+                Some(expected),
+            );
+        }
+    }
+
+    for start in [14, 15].map(HostID::new) {
+        assert!(driver.lookup(start, HostID::new(4)).is_none());
+    }
+}
+
+#[test]
+fn lookup_on_a_singleton_ring() {
+    let member = HostID::new(10);
+    let host = HostState::new(member, [member; crate::hosts::R], member);
+    let mut driver = LocalDriver::new(HashMap::from([(member.value, host)]));
+
+    for key in [0, 10, 20].map(HostID::new) {
+        assert_eq!(driver.lookup(member, key).map(|id| id.value), Some(member.value));
+        let request = sent_index(driver.step(member, Event::Lookup { start: member, key }));
+        let reply = sent_index(driver.step(member, Event::Deliver { sent_index: request }));
+        assert!(matches!(
+            driver.step(member, Event::Deliver { sent_index: reply }),
+            Ok(Outcome::Applied { sent_index: None })
+        ));
+        assert!(matches!(
+            driver.lookup_status(member), Some(LookupStatus::Found(owner)) if owner.value == member.value
+        ));
+    }
+}
+
+fn sent_index(result: Result<Outcome, CounterExhausted>) -> usize {
+    match result.unwrap() {
+        Outcome::Applied { sent_index: Some(index) } => index,
+        other => panic!("expected a send, got {other:?}"),
+    }
+}
+
+#[test]
+fn host_lookup_follows_packets_and_discards_replayed_replies() {
+    let mut driver = LocalDriver::bootstrap();
+    let requester = HostID::new(0);
+    let start = HostID::new(10);
+    let key = HostID::new(5);
+    sent_index(driver.step(requester, Event::Stabilize));
+    let mut request = sent_index(driver.step(requester, Event::Lookup { start, key }));
+    assert!(matches!(driver.step(requester, Event::Lookup { start, key }), Ok(Outcome::Ignored)));
+
+    for (round, peer) in [10, 20, 30, 0].into_iter().enumerate() {
+        let query = driver.history[request];
+        assert_eq!(query.dst.value, peer);
+        assert!(matches!(query.msg, Message::LookupRequest { request_id } if request_id == round as u64));
+        let reply = sent_index(driver.step(query.dst, Event::Deliver { sent_index: request }));
+        let obsolete_reply = sent_index(driver.step(query.dst, Event::Deliver { sent_index: request }));
+        let received = driver.step(requester, Event::Deliver { sent_index: reply });
+        if round < 3 {
+            request = sent_index(received);
+        } else {
+            assert!(matches!(received, Ok(Outcome::Applied { sent_index: None })));
+        }
+        assert!(matches!(
+            driver.step(requester, Event::Deliver { sent_index: obsolete_reply }),
+            Ok(Outcome::Discarded(DiscardReason::StaleReply))
+        ));
+    }
+    let host = &driver.hosts[&requester.value];
+    assert!(matches!(
+        driver.lookup_status(requester), Some(LookupStatus::Found(owner)) if owner.value == 10
+    ));
+    assert!(matches!(
+        host.pending_request, Some((_, Message::StabilizeFromSuccessorReq { request_id: 0 }))
+    ));
+    assert_eq!(host.next_request_id, 1);
+    assert_eq!(host.next_lookup_id, 4);
+}
+
+#[test]
+fn host_lookup_timeout_ignores_old_timers_and_replies() {
+    let mut driver = LocalDriver::bootstrap();
+    let [requester, start, key] = [0, 30, 0].map(HostID::new);
+    let request = sent_index(driver.step(requester, Event::Lookup { start, key }));
+    let reply = sent_index(driver.step(start, Event::Deliver { sent_index: request }));
+    assert!(matches!(
+        driver.step(requester, Event::LookupTimeout { request_id: 0 }),
+        Ok(Outcome::Applied { sent_index: None })
+    ));
+    assert!(matches!(driver.lookup_status(requester), Some(LookupStatus::Incomplete)));
+
+    let fresh = sent_index(driver.step(requester, Event::Lookup { start, key }));
+    assert!(matches!(
+        driver.step(requester, Event::LookupTimeout { request_id: 0 }), Ok(Outcome::Ignored)
+    ));
+    assert!(matches!(
+        driver.step(requester, Event::Deliver { sent_index: reply }),
+        Ok(Outcome::Discarded(DiscardReason::StaleReply))
+    ));
+    let fresh_reply = sent_index(driver.step(start, Event::Deliver { sent_index: fresh }));
+    assert!(matches!(
+        driver.step(requester, Event::Deliver { sent_index: fresh_reply }),
+        Ok(Outcome::Applied { sent_index: None })
+    ));
+    assert!(matches!(
+        driver.lookup_status(requester), Some(LookupStatus::Found(owner)) if owner.value == 0
+    ));
+}
+
+#[test]
+fn host_lookup_stops_at_the_hop_budget() {
+    let [member, successor, key] = [10, 20, 30].map(HostID::new);
+    let host = HostState::new(member, [successor; crate::hosts::R], successor);
+    let mut driver = LocalDriver::new(HashMap::from([(member.value, host)]));
+
+    let request = sent_index(driver.step(member, Event::Lookup { start: member, key }));
+    let reply = sent_index(driver.step(member, Event::Deliver { sent_index: request }));
+    assert!(matches!(
+        driver.step(member, Event::Deliver { sent_index: reply }),
+        Ok(Outcome::Applied { sent_index: None })
+    ));
+    assert!(matches!(driver.lookup_status(member), Some(LookupStatus::Incomplete)));
+    assert_eq!(driver.history.len(), 2);
 }

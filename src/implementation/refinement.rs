@@ -10,6 +10,9 @@ impl Message {
     pub(crate) open spec fn model(self) -> hosts::Message {
         match self {
             Self::Empty => hosts::Message::Empty,
+            Self::LookupRequest { request_id } => hosts::Message::LookupRequest { request_id: request_id as nat },
+            Self::LookupReply { request_id, successor } =>
+                hosts::Message::LookupReply { request_id: request_id as nat, successor },
             Self::StabilizeFromSuccessorReq { request_id } =>
                 hosts::Message::StabilizeFromSuccessorReq { request_id: request_id as nat },
             Self::StabilizeFromSuccessorReply { request_id, succ_list, prdc } =>
@@ -51,6 +54,8 @@ impl HostState {
                 None => None,
             },
             next_request_id: self.next_request_id as nat,
+            lookup: self.lookup.model(),
+            next_lookup_id: self.next_lookup_id as nat,
             handled_rectify_triggers: model_triggers(self.handled_rectify_triggers@.dom()),
         }
     }
@@ -162,7 +167,9 @@ pub(crate) open spec fn refines_delivery(
 pub(crate) open spec fn local_failure(
     previous: hosts::HostState, states: Map<HostID, hosts::HostState>,
 ) -> Option<hosts::HostState> {
-    let next = hosts::HostState { is_live: false, pending_request: None, ..previous };
+    let next = hosts::HostState {
+        is_live: false, pending_request: None, lookup: hosts::LookupStatus::Idle, ..previous
+    };
     previous.fail(states.insert(previous.id(), next), next)
 }
 
@@ -197,6 +204,10 @@ pub(crate) open spec fn packet_transition(
 ) -> Option<(hosts::HostState, Option<hosts::Packet>)> {
     let hosts::Packet { src, dst, msg } = packet;
     match msg {
+        hosts::Message::LookupRequest { request_id } =>
+            reply_transition(previous, previous.lookup_response(src, dst, request_id)),
+        hosts::Message::LookupReply { request_id, successor } =>
+            previous.accept_lookup_reply(src, dst, request_id, successor),
         hosts::Message::StabilizeFromSuccessorReq { request_id } =>
             reply_transition(previous, previous.stabilize_from_successor_response(src, dst, request_id)),
         hosts::Message::StabilizeFromSuccessorReply { request_id, succ_list, prdc } =>
@@ -235,7 +246,7 @@ pub(crate) open spec fn executes(
     result: EventResult, expected: Option<(hosts::HostState, Option<hosts::Packet>)>,
 ) -> bool {
     match expected {
-        Some((next, _)) if next.next_request_id > u64::MAX => result is Err,
+        Some((next, _)) if next.next_request_id > u64::MAX || next.next_lookup_id > u64::MAX => result is Err,
         _ => result is Ok && model_result(result) == expected,
     }
 }

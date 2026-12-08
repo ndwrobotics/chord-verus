@@ -11,9 +11,10 @@ use crate::{
 pub(super) const FRAME_LEN: usize = 1 + 8 * (R + 4);
 pub(super) type Frame = [u8; FRAME_LEN];
 
-pub(super) fn encode(packet: Packet) -> Frame {
+pub(super) fn encode(packet: Packet) -> Option<Frame> {
     let (tag, request, successors, extra) = match packet.msg {
         Message::Empty => (0, 0, [0; R], 0),
+        Message::LookupRequest { .. } | Message::LookupReply { .. } => return None,
         Message::StabilizeFromSuccessorReq { request_id } => (1, request_id, [0; R], 0),
         Message::StabilizeFromSuccessorReply {
             request_id,
@@ -44,7 +45,7 @@ pub(super) fn encode(packet: Packet) -> Frame {
     for (field, bytes) in fields.zip(frame[1..].chunks_exact_mut(8)) {
         bytes.copy_from_slice(&field.to_be_bytes());
     }
-    frame
+    Some(frame)
 }
 
 pub(super) fn decode(frame: &Frame) -> Option<Packet> {
