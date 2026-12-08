@@ -64,6 +64,8 @@ type EventResult = Result<Option<(HostState, Option<Packet>)>, CounterExhausted>
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DiscardReason {
     StaleReply,
+    /// The query stays pending. A live peer can answer the same request again.
+    ObsoleteStabilizationReply,
     DuplicateRectifyTrigger,
 }
 

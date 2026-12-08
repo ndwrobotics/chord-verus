@@ -67,7 +67,9 @@ impl LocalDriver {
         self.snapshots().len() == self.actions().len() + 1
             && self.snapshots()[self.actions().len() as int] == self.snapshot()
             && self.call_hosts().len() == self.actions().len()
-            && forall |t: nat| t < self.actions().len() ==> #[trigger] self.execution().conforms_at(t)
+            && (forall |t: nat| t < self.actions().len() ==> #[trigger] self.execution().conforms_at(t))
+            && (forall |t: nat| t < self.actions().len()
+                ==> #[trigger] self.execution().protocol_view().current_reply_at(t))
     }
 
     /// `bootstrap` supplies the initial-state premise and `step` preserves it.
@@ -89,27 +91,19 @@ impl LocalDriver {
         )
     }
 
-    pub(crate) open spec fn trace_preserves_ring(&self) -> bool {
-        let prefix = self.execution().protocol_view();
-        forall |t: nat| t < self.actions().len() ==> prefix.trace(t + 1)
-            .list_changing_reply_is_current(prefix.trace(t), #[trigger] (prefix.actions)(t))
-    }
-
-    /// Every recorded snapshot satisfies Zave's invariant and its six corollaries
-    /// when list-changing replies are current.
+    /// Every recorded snapshot from bootstrap satisfies Zave's invariant and its six corollaries.
     pub(crate) proof fn refine_with_invariant(&self) -> (execution: SpecExecution)
         requires
-            self.valid_trace(), self.execution().starts_from_bootstrap(), self.trace_preserves_ring(),
+            self.valid_trace(), self.execution().starts_from_bootstrap(),
         ensures
             execution == self.padded_protocol(),
-            execution.is_valid(), execution.invariant_preservation_assumptions(),
+            execution.is_valid(),
             forall |t: nat| t <= self.actions().len() ==> ({
                 let state = #[trigger] execution.trace(t);
                 state == self.snapshots()[t as int].model() && state.has_ring_safety()
             }),
     {
         let execution = self.refine_padded_trace();
-        self.padded_trace_preserves_ring(execution);
         let end = self.actions().len();
         assert forall |t: nat| t <= end implies ({
             let state = #[trigger] execution.trace(t);
@@ -142,29 +136,15 @@ impl LocalDriver {
                 self.model().label_stutter();
             }
         };
-        execution
-    }
-
-    /// Padding adds no joins or list-changing replies.
-    proof fn padded_trace_preserves_ring(&self, execution: SpecExecution)
-        requires
-            self.valid_trace(), self.trace_preserves_ring(),
-            execution == self.padded_protocol(), execution.is_valid(),
-        ensures execution.invariant_preservation_assumptions(),
-    {
-        let prefix = self.execution().protocol_view();
-        let end = self.actions().len();
-        assert(execution.trace(end) == self.model());
-        assert(execution.list_changing_replies_are_current()) by {
-            assert forall |t: nat| execution.trace(t + 1).list_changing_reply_is_current(
-                execution.trace(t), #[trigger] (execution.actions)(t),
-            ) by {
-                if t < end {
-                    assert(prefix.trace(t + 1).list_changing_reply_is_current(prefix.trace(t), (prefix.actions)(t)));
-                }
-            };
+        assert forall |t: nat| #[trigger] execution.current_reply_at(t) by {
+            if t < end {
+                assert(prefix.current_reply_at(t));
+                assert(execution.trace(t) == prefix.trace(t));
+                assert(execution.trace(t + 1) == prefix.trace(t + 1));
+                assert((execution.actions)(t) == (prefix.actions)(t));
+            }
         };
-        execution.establish_preservation();
+        execution
     }
 
     pub(crate) open spec fn valid_provenance(&self) -> bool {
@@ -192,6 +172,7 @@ impl LocalDriver {
             self.snapshots() == previous.snapshots().push(self.snapshot()),
             commits_host_action(previous.model(), self.model(), action),
             records_network_action(previous.model(), self.model(), action),
+            self.model().list_changing_reply_is_current(previous.model(), action),
             action.has_valid_origin(previous.actions().len(), previous.execution().action),
             match result {
                 Ok(Outcome::Applied { sent_index: Some(index) }) =>
@@ -234,6 +215,20 @@ impl LocalDriver {
             if let SystemAction::Host { received_from: Some(origin), .. } = label {
                 assert(origin < t);
                 assert((execution.action)(origin) == (previous_execution.action)(origin));
+            }
+        };
+        assert forall |t: nat| t < self.actions().len()
+            implies #[trigger] execution.protocol_view().current_reply_at(t) by {
+            if t < edge {
+                assert(previous_execution.protocol_view().current_reply_at(t));
+                assert((execution.snapshot)(t) == (previous_execution.snapshot)(t));
+                assert((execution.snapshot)(t + 1) == (previous_execution.snapshot)(t + 1));
+                assert((execution.action)(t) == (previous_execution.action)(t));
+            } else {
+                assert(t == edge);
+                assert((execution.snapshot)(t).model() == previous.model());
+                assert((execution.snapshot)(t + 1).model() == self.model());
+                assert((execution.action)(t) == action);
             }
         };
         assert forall |index: int| 0 <= index < self.sent_packets().len() implies ({
@@ -333,8 +328,21 @@ impl LocalDriver {
         let states = self.model().host_states;
         match event {
             Event::Deliver { sent_index } if sent_index < self.sent_packets().len()
-                && states.contains_key(id) && states.index(id).id() == id =>
-                discard_reason(states.index(id), self.sent_packets()[sent_index as int].model()),
+                && states.contains_key(id) && states.index(id).id() == id => {
+                let host = states.index(id);
+                let packet = self.sent_packets()[sent_index as int].model();
+                if let Some(reason) = discard_reason(host, packet) {
+                    Some(reason)
+                } else if packet_transition(host, packet) matches Some((next, _))
+                    && next.next_request_id <= u64::MAX
+                    && next.successors() != host.successors()
+                    && !packet.carries_current_stabilization_list(states)
+                {
+                    Some(DiscardReason::ObsoleteStabilizationReply)
+                } else {
+                    None
+                }
+            },
             _ => None,
         }
     }

@@ -216,21 +216,36 @@ impl SpecExecution {
         (self.trace_states)(t)
     }
 
-    /// Edge `t` connects state `t` to state `t + 1`.
+    /// Raw packet edge from state `t` to state `t + 1`, including send provenance.
     pub(crate) open spec fn valid_step_at(self, t: nat) -> bool {
         let label = (self.actions)(t);
         self.trace(t + 1).next_with_action(self.trace(t), label)
             && label.has_valid_origin(t, self.actions)
     }
 
-    pub(crate) open spec fn valid_prefix(self, end: nat) -> bool {
+    pub(crate) open spec fn valid_packet_prefix(self, end: nat) -> bool {
         self.trace(0).init()
             && forall |t: nat| t < end ==> #[trigger] self.valid_step_at(t)
     }
 
-    pub(crate) open spec fn is_valid(self) -> bool {
+    pub(crate) open spec fn current_reply_at(self, t: nat) -> bool {
+        self.trace(t + 1).list_changing_reply_is_current(self.trace(t), (self.actions)(t))
+    }
+
+    pub(crate) open spec fn valid_prefix(self, end: nat) -> bool {
+        self.valid_packet_prefix(end)
+            && forall |t: nat| t < end ==> #[trigger] self.current_reply_at(t)
+    }
+
+    /// The raw packet projection, before checking the maintenance admission rule.
+    pub(crate) open spec fn is_packet_trace(self) -> bool {
         self.trace(0).init()
             && forall |t: nat| #[trigger] self.valid_step_at(t)
+    }
+
+    /// Only replies that carry a live sender's current list may change a successor list.
+    pub(crate) open spec fn is_valid(self) -> bool {
+        self.is_packet_trace() && self.list_changing_replies_are_current()
     }
 }
 

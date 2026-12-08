@@ -216,7 +216,7 @@ impl LocalDriver {
     /// This is a finite-trace theorem about calls to the executable driver.
     pub(crate) proof fn stabilize_within_deadline(&self, timing: LocalTiming) -> (finished: nat)
         requires
-            self.valid_trace(), self.execution().starts_from_bootstrap(), self.trace_preserves_ring(),
+            self.valid_trace(), self.execution().starts_from_bootstrap(),
             self.stable_membership(timing.stable_from),
             self.maintenance_window(timing).gap > 0, self.stabilization_deadline(timing) <= self.actions().len(),
             self.bounded_schedule(timing), self.local_starts(timing),

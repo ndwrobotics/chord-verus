@@ -134,11 +134,7 @@ impl SpecState {
 
     pub(crate) open spec fn has_current_stabilization_reply(self, received: Option<Packet>) -> bool {
         match received {
-            Some(packet) => match packet.stabilization_reply() {
-                Some((peer, snapshot)) =>
-                    self.is_member(peer) && self.host_states.index(peer).successors() == snapshot,
-                None => true,
-            },
+            Some(packet) => packet.carries_current_stabilization_list(self.host_states),
             None => true,
         }
     }
@@ -678,62 +674,29 @@ impl SpecState {
 impl SpecExecution {
     /// A list-changing stabilization reply carries the live sender's list at dispatch.
     pub(crate) open spec fn list_changing_replies_are_current(self) -> bool {
-        forall |t: nat| self.trace(t + 1).list_changing_reply_is_current(
-            self.trace(t), #[trigger] (self.actions)(t),
-        )
-    }
-
-    /// Every non-join edge satisfies the checked transition relation for current
-    /// replies. Joins are discharged separately, so no join premise remains.
-    pub(crate) closed spec fn invariant_preservation_assumptions(self) -> bool {
-        forall |t: nat| !#[trigger] self.is_join(t)
-            ==> self.trace(t + 1).next_non_join_with_current_replies(self.trace(t))
-    }
-
-    pub(crate) proof fn establish_preservation_without_joins(self)
-        requires
-            self.is_valid(),
-            self.list_changing_replies_are_current(),
-            forall |t: nat| !#[trigger] self.is_join(t),
-        ensures self.invariant_preservation_assumptions(),
-    {
-        self.establish_preservation();
-    }
-
-    pub(crate) proof fn establish_preservation(self)
-        requires
-            self.is_valid(),
-            self.list_changing_replies_are_current(),
-        ensures self.invariant_preservation_assumptions(),
-    {
-        assert forall |t: nat| !#[trigger] self.is_join(t)
-            implies self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)) by {
-            assert(self.valid_step_at(t));
-            let label = (self.actions)(t);
-            let before = self.trace(t);
-            let after = self.trace(t + 1);
-            assert(after.next_with_action(before, label));
-            assert(after.list_changing_reply_is_current(before, label));
-            if let SystemAction::Host { id, .. } = label {
-                if after.is_member(id) && !before.is_member(id) {
-                    assert(self.is_join(t));
-                }
-            }
-            assert(after.non_join_action_with_current_replies(before, label));
-        };
+        forall |t: nat| #[trigger] self.current_reply_at(t)
     }
 
     pub(super) proof fn covered_non_join_step(self, t: nat)
-        requires self.invariant_preservation_assumptions(), !self.is_join(t),
+        requires self.is_valid(), !self.is_join(t),
         ensures self.trace(t + 1).next_non_join_with_current_replies(self.trace(t)),
     {
+        assert(self.valid_step_at(t));
+        let label = (self.actions)(t);
+        let before = self.trace(t);
+        let after = self.trace(t + 1);
+        assert(self.current_reply_at(t));
+        if let SystemAction::Host { id, .. } = label {
+            if after.is_member(id) && !before.is_member(id) {
+                assert(self.is_join(t));
+            }
+        }
+        assert(after.non_join_action_with_current_replies(before, label));
     }
 
     /// Induction on the prefix ending at `t`.
     pub(crate) proof fn invariant_holds_at(self, t: nat)
-        requires
-            self.is_valid(),
-            self.invariant_preservation_assumptions(),
+        requires self.is_valid(),
         ensures
             self.trace(t).invariant(),
             self.trace(t).live_hosts_well_formed(),
@@ -753,6 +716,7 @@ impl SpecExecution {
             if self.is_join(prev) {
                 self.trace(t).join_preserves_invariant(self.trace(prev), label);
             } else {
+                self.covered_non_join_step(prev);
                 self.trace(t).non_join_step_preserves_invariant(self.trace(prev));
             }
             self.trace(t).step_preserves_host_ids_well_formed(self.trace(prev), label);
@@ -761,7 +725,7 @@ impl SpecExecution {
     }
 
     pub(crate) proof fn ring_safety_holds_at(self, t: nat)
-        requires self.is_valid(), self.invariant_preservation_assumptions(),
+        requires self.is_valid(),
         ensures self.trace(t).has_ring_safety(),
     {
         self.invariant_holds_at(t);

@@ -176,7 +176,7 @@ impl SpecExecution {
         self, fixed_from: nat, round_start: nat, from: nat, until: nat, member: HostID, length: nat,
     )
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(),
+            self.is_valid(),
             self.live_successors_fixed_from(fixed_from),
             fixed_from <= round_start <= from <= until,
             self.trace(fixed_from).is_member(member), 1 < length <= R,
@@ -215,7 +215,7 @@ impl SpecExecution {
         self, window: MaintenanceWindow, fixed_from: nat, from: nat, length: nat, members: Set<HostID>,
     ) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(), self.bounded_starts(window),
+            self.is_valid(), self.bounded_starts(window),
             self.live_successors_fixed_from(fixed_from),
             window.stable_from <= fixed_from <= from, from + 2 * window.gap <= window.end, 1 < length <= R,
             self.successor_prefixes_from(fixed_from, from, (length - 1) as nat),
@@ -253,7 +253,7 @@ impl SpecExecution {
         self, window: MaintenanceWindow, fixed_from: nat, length: nat,
     ) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(), self.bounded_starts(window),
+            self.is_valid(), self.bounded_starts(window),
             self.live_successors_fixed_from(fixed_from), 1 <= length <= R,
             window.stable_from <= fixed_from,
             fixed_from + 2 * (length - 1) * window.gap <= window.end,
@@ -291,7 +291,7 @@ impl SpecExecution {
     /// Third phase: successive stabilization rounds make all list entries correct.
     pub(super) proof fn eventually_correct_successor_lists(self, window: MaintenanceWindow, fixed_from: nat) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(), self.bounded_starts(window),
+            self.is_valid(), self.bounded_starts(window),
             self.membership_stable_from(fixed_from), self.neighbors_fixed_from(fixed_from),
             window.stable_from <= fixed_from, fixed_from + (2 * (R - 1)) * window.gap <= window.end,
             at_most_k_until_live_succ(fixed_from, 0, self),
