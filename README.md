@@ -1,6 +1,96 @@
 # Verified Chord
 
-A Verus model of Chord ring maintenance, written in Rust.
+A Rust and Verus model of corrected Chord ring maintenance, with an in-memory
+driver and a fixed-membership TCP driver. The [verification status](#verification-status)
+summarizes the checked results, their assumptions, and the open proof and
+implementation gaps.
+
+## Verification status
+
+### Machine-checked results
+
+- Verus checks the [host proofs](src/hosts/proofs.rs), including request-ID
+  monotonicity and transition scenarios for join, stabilize, and rectify. A
+  [system lemma](src/system/proofs.rs) connects changes to registered hosts to
+  valid host steps.
+- Verus checks that Zave's invariant implies `NoDuplicates` and
+  `OrderedSuccessorLists` for fixed-length lists, and implies `AtLeastOneRing`,
+  `AtMostOneRing`, `OrderedRing`, and `ConnectedAppendages`.
+  [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
+- Verus checks initialization from `SpecState::init` and preservation for
+  non-join steps when list-changing stabilization replies carry the current
+  successor list of a live peer. [Preservation proof](src/system/preservation.rs)
+- Verus checks that rectification installs only live predecessors once
+  pre-stability notifications from departed senders and their pending queries
+  have drained. [Rectification proof](src/system/convergence/rectification.rs)
+- Verus checks that a valid execution satisfying the invariant preservation
+  premises reaches and stays in an ideal state within `(8N² + 12) × G`
+  global steps after membership stabilizes, for `N` live nodes, when maintenance
+  is bounded by `G` global steps through that deadline. The proof establishes
+  live first successors, correct first successors and predecessors, and then
+  correct successor-list tails. [Convergence proof](src/system/convergence.rs) ·
+  [Preservation and progress premises](ASSUMPTIONS.md#execution-traces-for-convergence)
+- Verus checks that each recorded `LocalDriver` snapshot from valid
+  initialization satisfies Zave's invariant and six corollaries, assuming
+  join preservation and current list-changing replies. With those safety
+  premises, `N` stable live members, a host maintenance budget of `H` calls,
+  and scheduling skew `S`, the driver reaches an ideal state within
+  `(8N² + 12) × N × S × H` driver calls after membership stabilizes. The
+  liveness theorem applies through the end of a recorded run that reaches the
+  deadline.
+  [LocalDriver safety](src/implementation/local_driver/proofs.rs) ·
+  [LocalDriver liveness](src/implementation/local_driver/progress.rs) ·
+  [Clock and service assumptions](ASSUMPTIONS.md#localdriver-clocks-and-liveness)
+- On an ideal `LocalDriver` snapshot with valid registered keys, Verus checks
+  that the successor walk and cached finger routing return the same unique key
+  owner. The router
+  scans fingers in descending index order, checks clockwise progress, and
+  bounds the number of hops by the number of registered positions. The cache
+  borrows the driver for the duration of use.
+  [Snapshot routing](src/implementation/local_driver/routing.rs)
+- Verus checks that each successful TCP loop iteration returns one ghost
+  step record, either a host action or a stutter, and retains send-occurrence
+  witnesses through its queues.
+  [`NetworkDriver::run_once`](src/implementation/network_driver/network_driver.rs)
+  calls the scheduled node's executable event loop. `state_at` replays the
+  resulting states and receipts from bootstrap. Each edge checks the host-loop
+  contract, records any concrete send in the network state, and matches any
+  dispatch to the same concrete packet at its earlier send occurrence.
+  `NetworkDriver::is_valid` requires every prefix to be valid. The refinement
+  theorem projects any valid driver trace to a valid Chord system execution.
+  [`NetworkDriver::refine_with_invariant`](src/implementation/network_driver/network_driver.rs)
+  proves Zave's invariant and its six corollaries at every projected state when
+  list-changing stabilization replies carry a live sender's current list.
+  Loopback tests exercise the transport and local event loop.
+  [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
+- Verus checks the bounded lookup against an ideal snapshot and the in-memory
+  host transitions for lookup requests, replies, and timeouts. For a completed
+  message lookup, the ownership proof uses an ideal ring at the final reply's
+  send and the same live membership at completion.
+  [Lookup proofs](src/system/routing.rs) · [Host lookup transitions](src/implementation/routing.rs)
+
+### Open proof obligations and implementation limits
+
+- **Join preservation.** The trace theorems assume that join steps preserve
+  Zave's invariant and live-host well-formedness. Proving this for valid join
+  steps remains open. [Convergence premises](ASSUMPTIONS.md#execution-traces-for-convergence)
+- **Delayed stabilization replies.** The host model accepts replies that
+  match the pending request and carry an older successor-list snapshot.
+  Preservation for these steps remains open. [Reply freshness premise](ASSUMPTIONS.md#non-join-preservation-and-stabilization-replies) ·
+  [Open obligations and counterexample](TODO.md)
+- **End-to-end TCP guarantees.** The executable TCP driver runs stabilization
+  and rectification for a fixed four-member ring. Dynamic membership, failure
+  detection, and message lookup are outside that driver. The TCP refinement
+  theorem relies on trusted socket contracts and a valid global trace.
+  Establishing convergence for a deployment also requires showing that its
+  execution meets the theorem's preservation and maintenance premises.
+  [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment) ·
+  [Maintenance bounds](ASSUMPTIONS.md#bounded-maintenance)
+- **Lookup during churn.** Snapshot lookup requires an ideal ring. Correctness
+  for a completed in-memory message lookup uses an ideal ring when the final
+  reply is sent and the same live membership at completion. Guaranteed
+  completion and ownership under arbitrary churn remain open.
+  [Lookup assumptions](ASSUMPTIONS.md#successor-lookup-uses-an-ideal-snapshot)
 
 ## Repository guide
 
@@ -34,68 +124,6 @@ A Verus model of Chord ring maintenance, written in Rust.
    schedules directly to `SpecExecution`,
    and the [host adapters](src/implementation/network_driver/host_steps.rs)
    supply the local event facts.
-
-## Verification status
-
-- Verus checks the [host proofs](src/hosts/proofs.rs), including request-ID
-  monotonicity and transition scenarios for join, stabilize, and rectify. A
-  [system lemma](src/system/proofs.rs) connects changes to registered hosts to
-  valid host steps.
-- Verus checks that Zave's invariant implies `NoDuplicates` and
-  `OrderedSuccessorLists` for fixed-length lists, and implies `AtLeastOneRing`,
-  `AtMostOneRing`, `OrderedRing`, and `ConnectedAppendages`.
-  [Successor-list proofs](src/system/invariant.rs) · [Ring proofs](src/system/topology.rs)
-- Verus checks initialization from `SpecState::init` and preservation for
-  non-join steps when list-changing stabilization replies carry the current
-  successor list of a live peer. Preservation for joins and unrestricted
-  stabilization replies remains open. [Preservation proof](src/system/preservation.rs) ·
-  [Proof obligations](TODO.md) · [Project assumptions](ASSUMPTIONS.md)
-- Verus checks that rectification installs only live predecessors once
-  pre-stability notifications from departed senders and their pending queries
-  have drained. [Rectification proof](src/system/convergence/rectification.rs)
-- Verus checks that a valid execution with stable membership and bounded
-  maintenance reaches and stays in an ideal state within `(8N² + 12) × G`
-  global steps for `N` live nodes and a maintenance budget of `G` global steps. The proof establishes live first successors, correct first
-  successors and predecessors, and then correct successor-list tails.
-  [Convergence proof](src/system/convergence.rs) · [Successor-list convergence](src/system/convergence/successor_lists.rs)
-- Verus checks that each recorded LocalDriver snapshot satisfies Zave's
-  invariant and six corollaries when joins preserve the invariant and
-  list-changing replies are current. It also checks that stable traces with
-  a host maintenance budget of `H` calls and scheduling skew `S` reach
-  ideality within `(8N² + 12) × N × S × H` driver calls. The liveness
-  theorem applies through the end of a recorded run that meets the deadline.
-  [LocalDriver safety](src/implementation/local_driver/proofs.rs) ·
-  [LocalDriver liveness](src/implementation/local_driver/progress.rs) ·
-  [Clock and service assumptions](ASSUMPTIONS.md#localdriver-clocks-and-liveness)
-- On an ideal `LocalDriver` snapshot with valid registered keys, Verus checks
-  that the successor walk and cached finger routing return the same unique key
-  owner. The router
-  scans fingers in descending index order, checks clockwise progress, and
-  bounds the number of hops by the number of registered positions. The cache
-  borrows the driver for the duration of use.
-  [Snapshot routing](src/implementation/local_driver/routing.rs)
-- Verus checks that each successful TCP loop iteration returns one ghost
-  step record, either a host action or a stutter, and retains send-occurrence
-  witnesses through its queues.
-  [`NetworkDriver::run_once`](src/implementation/network_driver/network_driver.rs)
-  calls the scheduled node's executable event loop. `state_at` replays the
-  resulting states and receipts from bootstrap. Each edge checks the host-loop
-  contract, records any concrete send in the network state, and matches any
-  dispatch to the same concrete packet at its earlier send occurrence.
-  `NetworkDriver::is_valid` requires every prefix to be valid. The refinement
-  theorem projects any valid driver trace to a valid Chord system execution.
-  [`NetworkDriver::refine_with_invariant`](src/implementation/network_driver/network_driver.rs)
-  proves Zave's invariant and its six corollaries at every projected state when
-  list-changing stabilization replies carry a live sender's current list.
-  Loopback tests exercise the transport and local event loop.
-  [TCP deployment assumptions](ASSUMPTIONS.md#tcp-deployment)
-- Verus checks the bounded lookup against an ideal snapshot and the in-memory
-  host transitions for lookup requests, replies, and timeouts. For a completed
-  message lookup, the ownership proof uses an ideal ring at the final reply's
-  send and the same live membership at completion.
-  [Lookup proofs](src/system/routing.rs) · [Host lookup transitions](src/implementation/routing.rs)
-
-See [TODO.md](TODO.md) for tracked model gaps.
 
 ## What to review by hand
 
@@ -156,6 +184,9 @@ When upgrading Verus, update the matching `vstd` dependency as well.
 ## Development
 
 ```powershell
+# Format Rust code.
+cargo fmt
+
 # Check all proofs.
 cargo verus verify
 
