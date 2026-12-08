@@ -19,6 +19,8 @@ IronFleet starts with an abstract system specification, then defines a distribut
 
 See the [repository guide](README.md#repository-guide) for the module layout and the [verification status](README.md#verification-status) for checked results and open proof obligations.
 
+Update the README when a change affects what the project has achieved or what remains unproved or unimplemented. State the assumptions behind each guarantee and the scope of the implementation it covers.
+
 When changing host semantics, inspect the corresponding `HostState::step` cases and proofs. Use the existing wraparound, rectify-dispatch, and request-sequence proofs as examples. Keep claims scoped to the model being verified. Eventual ring convergence requires a system-level model and progress assumptions.
 
 ## Verus workflow
@@ -27,6 +29,7 @@ When changing host semantics, inspect the corresponding `HostState::step` cases 
 - Parenthesize block expressions in `requires` and `ensures` lists. For example, write `({ let valid = predicate(); valid }),`. Verus Analyzer can parse a bare block as the function body even when Verus accepts the contract.
 - Preserve the property when fixing a proof. Add a lemma, assertion, or narrowly scoped unfolding when the solver needs a missing fact. Keep any change to trusted assumptions or public contracts explicit.
 - Use Verus `0.2026.10.18.7d82994` and Rust `1.99.1` for the documented setup. [`Cargo.toml`](Cargo.toml) pins `vstd` to `0.0.0-2026-10-18-0147` and pins `verus_temporal_logic` to a Git revision. Keep the Verus toolchain and the direct and patched `vstd` versions compatible when upgrading.
+- Run `cargo fmt` from the crate root after changing Rust code.
 
 Run these commands from the crate root. [Verus Cargo guide](https://verus-lang.github.io/verus/guide/cargo_verus.html)
 
