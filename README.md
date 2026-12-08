@@ -66,6 +66,14 @@ A Verus model of Chord ring maintenance, written in Rust.
   [LocalDriver safety](src/implementation/local_driver/proofs.rs) ·
   [LocalDriver liveness](src/implementation/local_driver/progress.rs) ·
   [Clock and service assumptions](ASSUMPTIONS.md#localdriver-clocks-and-liveness)
+- Under bounded dispatch and successful stabilization in logical edges, and
+  with a bound on the age of handled packets, Verus checks convergence after
+  the last membership loss even when joins follow that loss. The convergence
+  deadline starts when membership becomes stable. For a recording that meets
+  these bounds, the LocalDriver theorem establishes the ideal snapshot and
+  well-formed identifiers required to build a finger router.
+  [Synchronous convergence](src/system/convergence/synchronous.rs) ·
+  [LocalDriver timing proof](src/implementation/local_driver/synchronous.rs)
 - On an ideal `LocalDriver` snapshot, Verus checks that the successor walk
   and cached finger routing return the same unique key owner. The router
   scans fingers in descending index order, checks clockwise progress, and

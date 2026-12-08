@@ -6,6 +6,7 @@ mod successor_lists;
 mod progress;
 mod routing;
 mod membership;
+pub(crate) mod synchronous;
 
 pub(crate) use progress::MaintenanceWindow;
 

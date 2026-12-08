@@ -108,6 +108,30 @@ The caller must bound successful starts, packet dispatch, and retirement of requ
 
 `LocalDriver::stabilize_within_deadline` applies to a recorded execution that extends through the deadline and meets the timing premises. Every recorded snapshot from the returned stabilization point through the final snapshot is ideal. The proof extends the final snapshot with ghost stutters to reuse the protocol theorem. Those stutters supply neither host calls nor maintenance events, and the timing premises only use windows within the observed trace. A concrete scheduler or deployment must establish the premises for its own execution. [LocalDriver liveness theorem](src/implementation/local_driver/progress.rs) · [Trace projection](src/implementation/local_driver/proofs.rs)
 
+## Synchronous delivery in protocol edges
+
+`SynchronousBounds` measures delivery delay `D` and the period `P` between
+successful stabilization starts in logical edges. Both bounds are positive,
+and even a stutter consumes one edge. In each full service window, a peer
+that stays live starts stabilization, and each send whose endpoints remain
+live through its deadline is dispatched within `D` edges. A later successful
+start witnesses retirement of any older pending request. Each handled packet
+must also be at most `D` edges old, including a replay and a packet sent by a
+peer that has since departed. This age bound prevents old notifications from
+starting rectification after the first maintenance window. A discard can
+witness dispatch of its send occurrence without starting rectification.
+
+The convergence deadline uses `G = max(D, P)` and starts once membership is
+stable. The after-last-loss theorem requires these service bounds on every
+finite prefix, so it also covers joins that occur after the last failure.
+`LocalDriver::synchronous_stabilize_within_deadline` applies the same theorem
+to a recording that reaches the deadline. The caller supplies service evidence
+through that deadline and the age bound across all observed edges. Ghost
+stutters after the recording supply no service events. These are assumptions
+on the scheduler and transport, measured in logical steps.
+[Protocol timing proof](src/system/convergence/synchronous.rs) ·
+[LocalDriver timing proof](src/implementation/local_driver/synchronous.rs)
+
 ## Ideal-snapshot routing
 
 A key is a `HostID` position. Its owner is the first live member encountered

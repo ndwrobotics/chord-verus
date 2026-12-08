@@ -30,6 +30,9 @@ mod proofs;
 pub(crate) mod progress;
 
 #[cfg(verus_keep_ghost)]
+mod synchronous;
+
+#[cfg(verus_keep_ghost)]
 use super::{
     driver_contract::{
         commits_host_action, records_network_action,

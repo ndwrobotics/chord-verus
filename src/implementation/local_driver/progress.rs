@@ -36,7 +36,7 @@ impl LocalDriver {
             ==> !#[trigger] execution.is_join(t) && !execution.is_fail(t)
     }
 
-    proof fn padded_membership_stays_stable(&self, from: nat)
+    pub(super) proof fn padded_membership_stays_stable(&self, from: nat)
         requires self.valid_trace(), self.stable_membership(from),
         ensures self.padded_protocol().membership_stable_from(from),
     {
