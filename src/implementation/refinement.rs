@@ -138,6 +138,8 @@ impl DiscardReason {
     pub(crate) open spec fn model(self, packet: hosts::Packet) -> hosts::HostAction {
         match self {
             Self::StaleReply => hosts::HostAction::DiscardStaleReply { packet },
+            Self::ObsoleteStabilizationReply =>
+                hosts::HostAction::DiscardObsoleteStabilizationReply { packet },
             Self::DuplicateRectifyTrigger => hosts::HostAction::DiscardDuplicateRectifyTrigger { packet },
         }
     }

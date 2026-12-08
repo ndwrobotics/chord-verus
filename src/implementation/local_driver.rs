@@ -4,10 +4,12 @@
 //! pre-state for joins and timeouts and lets the driver check failure guards.
 //! Indexed packet delivery permits replay, reordering, and delayed snapshots.
 //! The checked counters and caller-selected schedule give a finite trace
-//! guarantee from bootstrap. Bounded maintenance and ring preservation
-//! require separate evidence about a run.
+//! guarantee from bootstrap. Delivery checks freshness before changing a
+//! successor list. Bounded maintenance depends on the caller's schedule.
 
-use super::{driver_contract::DriverSnapshot, CounterExhausted, Delivery, DiscardReason, HostState, Packet};
+use super::{
+    driver_contract::DriverSnapshot, CounterExhausted, Delivery, DiscardReason, HostState, Message, Packet,
+};
 use crate::{
     hosts::R,
     ring::{between_exec, HostID},
@@ -46,6 +48,25 @@ use proofs::{
 use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
+
+fn same_successor_list(left: &[HostID; R], right: &[HostID; R]) -> (same: bool)
+    ensures same == (left@ == right@),
+{
+    let mut index = 0;
+    while index < R
+        invariant
+            index <= R,
+            forall |i: int| 0 <= i < index ==> left@[i] == right@[i],
+        decreases R - index,
+    {
+        if left[index].value != right[index].value {
+            return false;
+        }
+        index += 1;
+    }
+    assert(left@ =~= right@);
+    true
+}
 
 pub(crate) enum Event {
     Stabilize,
@@ -198,6 +219,7 @@ impl LocalDriver {
                 let action = final(self).actions()[edge as int];
                 final(self).actions() == old(self).actions().push(action)
                     && final(self).model().next_with_action(old(self).model(), action)
+                    && final(self).model().list_changing_reply_is_current(old(self).model(), action)
                     && action.has_valid_origin(edge, |t: nat| old(self).actions()[t as int])
                     && event.labels(result, id, action, old(self).sent_packets(), old(self).send_origins())
                     && action.sent_packet().is_some()
@@ -237,6 +259,7 @@ impl LocalDriver {
             final(self).snapshots@ == old(self).snapshots@,
             commits_host_action(old(self).model(), final(self).model(), dispatch.1@),
             records_network_action(old(self).model(), final(self).model(), dispatch.1@),
+            final(self).model().list_changing_reply_is_current(old(self).model(), dispatch.1@),
             dispatch.1@.has_valid_origin(old(self).actions@.len(), |t: nat| old(self).actions@[t as int]),
             event.labels(dispatch.0, id, dispatch.1@, old(self).sent_packets(), old(self).send_origins()),
             !matches!(dispatch.0, Ok(Outcome::Applied { .. })) ==> final(self).model() == old(self).model(),
@@ -321,6 +344,21 @@ impl LocalDriver {
                 match delivery {
                     Ok(Delivery::Handled(next, sent)) => {
                         assert(refines_step(Ok(Some((next, sent))), *host, states, action));
+                        if !same_successor_list(&host.successors, &next.successors)
+                            && !self.reply_list_is_current(packet)
+                        {
+                            let reason = DiscardReason::ObsoleteStabilizationReply;
+                            let ghost discard = reason.model(packet.model());
+                            proof {
+                                assert(packet.model().stabilization_reply().is_some());
+                                assert(host.refine().step_with_action(&host.refine(), states, discard, None));
+                                assert(states.insert(id, host.refine()) =~= states);
+                            }
+                            return (
+                                Ok(Outcome::Discarded(reason)),
+                                Ghost(SystemAction::Host { id, action: discard, sent: None, received_from }),
+                            );
+                        }
                         Ok(Some((next, sent)))
                     },
                     Ok(Delivery::Ignored) => Ok(None),
@@ -368,6 +406,21 @@ impl LocalDriver {
             None => None,
         };
         (Ok(Outcome::Applied { sent_index }), Ghost(label))
+    }
+
+    /// Checks the snapshot against the shared map immediately before dispatch commits.
+    fn reply_list_is_current(&self, packet: Packet) -> (current: bool)
+        ensures current == packet.model().carries_current_stabilization_list(self.model().host_states),
+    {
+        let snapshot = match packet.msg {
+            Message::StabilizeFromSuccessorReply { succ_list, .. }
+            | Message::StabilizeFromPredecessorReply { succ_list, .. } => succ_list,
+            _ => return true,
+        };
+        match self.host(packet.src) {
+            Some(sender) => sender.is_live && same_successor_list(&sender.successors, &snapshot),
+            None => false,
+        }
     }
 
     fn registered_keys(&self) -> (keys: Vec<u64>)

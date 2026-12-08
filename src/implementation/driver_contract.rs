@@ -128,24 +128,24 @@ impl DriverExecution {
         );
     }
 
-    /// A finite run with `end` events projects to a protocol prefix through state `end`.
+    /// A finite run with `end` events projects to a packet prefix through state `end`.
     pub(crate) proof fn refine_prefix(self, end: nat)
         requires
             self.starts_from_bootstrap(),
             forall |t: nat| t < end ==> #[trigger] self.conforms_at(t),
-        ensures self.protocol_view().valid_prefix(end),
+        ensures self.protocol_view().valid_packet_prefix(end),
     {
         assert forall |t: nat| t < end implies #[trigger] self.protocol_view().valid_step_at(t) by {
             self.refine_at(t);
         };
     }
 
-    /// Any complete run meeting the driver contract refines the protocol.
+    /// Any complete run meeting the driver contract refines the packet model.
     pub(crate) proof fn refine_execution(self)
         requires
             self.starts_from_bootstrap(),
             forall |t: nat| #[trigger] self.conforms_at(t),
-        ensures self.protocol_view().is_valid(),
+        ensures self.protocol_view().is_packet_trace(),
     {
         assert forall |t: nat| #[trigger] self.protocol_view().valid_step_at(t) by {
             self.refine_at(t);
@@ -159,7 +159,7 @@ impl DriverExecution {
             forall |t: nat| #[trigger] self.conforms_at(t),
             self.protocol_view().membership_stable_from(window.stable_from),
             self.protocol_view().bounded_maintenance(window),
-            self.protocol_view().invariant_preservation_assumptions(),
+            self.protocol_view().list_changing_replies_are_current(),
             window.stable_from + stabilization_steps(
                 self.protocol_view().trace(window.stable_from).live_members().len(), window.gap,
             ) <= window.end,

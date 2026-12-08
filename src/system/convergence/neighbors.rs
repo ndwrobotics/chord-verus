@@ -209,7 +209,7 @@ impl SpecExecution {
 
     pub(super) open spec fn neighbor_repair_from(self, stable_from: nat, from: nat) -> bool {
         self.is_valid() && self.membership_stable_from(stable_from)
-            && self.invariant_preservation_assumptions() && stable_from <= from
+            && stable_from <= from
             && at_most_k_until_live_succ(from, 0, self) && self.live_rectify_installations_from(from)
     }
 
@@ -599,7 +599,7 @@ impl SpecExecution {
     proof fn fixed_neighbors_are_reciprocal(self, window: MaintenanceWindow, from: nat)
         requires
             self.is_valid(), self.bounded_starts(window), self.bounded_dispatch(window), self.membership_stable_from(window.stable_from),
-            self.invariant_preservation_assumptions(), window.stable_from <= from,
+            window.stable_from <= from,
             self.neighbors_fixed_through(from, from + 4 * window.gap),
             from + 4 * window.gap <= window.end, at_most_k_until_live_succ(from, 0, self),
         ensures self.trace(from).reciprocal_best_successors(),

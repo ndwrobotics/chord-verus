@@ -191,12 +191,12 @@ impl NetworkDriver {
         }
     }
 
-    /// Every valid schedule of executable calls projects to a valid Chord execution.
+    /// Every valid schedule of executable calls projects to a raw packet trace.
     pub(crate) proof fn refine(self) -> (execution: DriverExecution)
         requires self.is_valid(),
         ensures
             execution == self.execution(),
-            execution.protocol_view().is_valid(),
+            execution.protocol_view().is_packet_trace(),
             forall |t: nat| !#[trigger] execution.protocol_view().is_join(t),
             forall |t: nat| #[trigger] execution.protocol_view().trace(t)
                 == self.state_at(t).unwrap().refine(),
@@ -226,7 +226,6 @@ impl NetworkDriver {
     {
         let driver_execution = self.refine();
         let execution = driver_execution.protocol_view();
-        execution.establish_preservation_without_joins();
         assert forall |t: nat| (#[trigger] execution.trace(t)).has_ring_safety() by {
             execution.ring_safety_holds_at(t);
         };

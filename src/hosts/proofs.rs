@@ -352,6 +352,43 @@ impl HostState {
         assert(self.successors() == seq![peer] + snapshot.take((R - 1) as int));
         assert(seq![peer][0] == peer);
     }
+
+    /// Only a join can activate an inactive host.
+    pub(crate) proof fn inactive_step_is_join(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
+    )
+        requires
+            self.step_with_action(prev, hosts, action, sent),
+            !prev.is_live(),
+            self.is_live(),
+        ensures action is Join,
+    {
+    }
+
+    /// A join copies a live contact's list, adopts the contact as predecessor, and idles.
+    pub(crate) proof fn join_installs_contact_list(
+        &self, prev: &Self, hosts: Map<HostID, HostState>, contact: HostID,
+    )
+        requires prev.join(hosts, contact) == Some(*self),
+        ensures
+            !prev.is_live(),
+            prev.id() == self.id(),
+            hosts.contains_key(contact),
+            hosts.index(contact).is_live(),
+            between(contact, self.id(), hosts.index(contact).successors()[0]),
+            self.is_live(),
+            self.successors() == hosts.index(contact).successors(),
+            self.successors().len() == R,
+            self.predecessor() == contact,
+            self.pending_request.is_none(),
+    {
+    }
+
+    pub(crate) proof fn idle_has_closer_pending_stabilization(&self)
+        requires self.pending_request.is_none(),
+        ensures self.pending_stabilization_is_closer(),
+    {
+    }
 }
 
 proof fn host_step_preserves_request_sequence(

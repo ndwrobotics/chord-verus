@@ -340,7 +340,7 @@ impl SpecExecution {
         self, stable_from: nat, from: nat, to: nat, id: HostID, index: int,
     ) -> (new_index: int)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(), self.membership_stable_from(stable_from),
+            self.is_valid(), self.membership_stable_from(stable_from),
             stable_from <= from <= to,
             self.trace(from).is_member(id), self.trace(from).is_best_succ(id, index),
         ensures self.trace(to).is_best_succ(id, new_index), new_index <= index,
@@ -384,7 +384,7 @@ impl SpecExecution {
         self, window: MaintenanceWindow, from: nat, id: HostID, bound: nat,
     ) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(),
+            self.is_valid(),
             self.membership_stable_from(window.stable_from), self.bounded_starts(window), self.bounded_dead_requests(window),
             window.stable_from <= from, from + 2 * window.gap <= window.end, self.trace(from).is_member(id), bound > 0,
             exists |i: int| #[trigger] self.trace(from).is_best_succ(id, i) && i <= bound,
@@ -470,7 +470,7 @@ impl SpecExecution {
         self, window: MaintenanceWindow, from: nat, bound: nat, members: Set<HostID>,
     ) -> (finished: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(),
+            self.is_valid(),
             self.membership_stable_from(window.stable_from), self.bounded_starts(window), self.bounded_dead_requests(window),
             window.stable_from <= from, from + 2 * window.gap <= window.end, bound > 0, at_most_k_until_live_succ(from, bound, self),
             forall |id: HostID| #[trigger] members.contains(id) ==> self.trace(from).is_member(id),
@@ -511,7 +511,7 @@ impl SpecExecution {
 
     proof fn reciprocal_snapshot_is_correct(self, at: nat)
         requires
-            self.is_valid(), self.invariant_preservation_assumptions(),
+            self.is_valid(),
             at_most_k_until_live_succ(at, 0, self), self.trace(at).reciprocal_best_successors(),
         ensures forall |member: HostID| self.trace(at).is_member(member)
             ==> #[trigger] self.trace(at).has_correct_neighbors(member),
@@ -556,7 +556,7 @@ proof fn bounded_live_first_successors(execution: SpecExecution, window: Mainten
     -> (finished: nat)
     requires
         execution.is_valid(), execution.bounded_starts(window), execution.bounded_dead_requests(window),
-        execution.membership_stable_from(window.stable_from), execution.invariant_preservation_assumptions(),
+        execution.membership_stable_from(window.stable_from),
         rounds <= R - 1, window.stable_from + 2 * rounds * window.gap <= window.end,
     ensures
         window.stable_from <= finished <= window.stable_from + 2 * rounds * window.gap,
@@ -606,7 +606,6 @@ pub(crate) proof fn protocol_convergence(execution: SpecExecution, window: Maint
         execution.is_valid(),
         execution.bounded_maintenance(window),
         execution.membership_stable_from(window.stable_from),
-        execution.invariant_preservation_assumptions(),
         window.stable_from
             + stabilization_steps(execution.trace(window.stable_from).live_members().len(), window.gap)
             <= window.end,

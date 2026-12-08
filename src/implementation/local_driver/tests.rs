@@ -1,7 +1,8 @@
 use super::{Event, LocalDriver, Outcome};
 use crate::{
+    hosts::R,
     implementation::{CounterExhausted, DiscardReason, HostState, Message},
-    ring::HostID,
+    ring::{between_exec, HostID},
 };
 use std::collections::HashMap;
 
@@ -202,7 +203,7 @@ fn driver_rejects_failure_that_strands_a_survivor() {
 }
 
 #[test]
-fn driver_accepts_a_matching_reply_with_a_delayed_snapshot() {
+fn driver_discards_a_matching_reply_with_a_stale_snapshot() {
     let [owner, successor] = [10, 20].map(HostID::new);
     let host = HostState::new(owner, [20, 40, 50].map(HostID::new), successor);
     let peer = HostState::new(successor, [30, 40, 50].map(HostID::new), owner);
@@ -226,11 +227,26 @@ fn driver_accepts_a_matching_reply_with_a_delayed_snapshot() {
     ));
     assert_eq!(driver.hosts[&20].successors.map(|id| id.value), [40, 50, 51]);
 
+    // The reply in flight still carries the old snapshot [30, 40, 50].
     assert!(matches!(
         driver.step(owner, Event::Deliver { sent_index: 1 }).unwrap(),
+        Outcome::Discarded(DiscardReason::ObsoleteStabilizationReply)
+    ));
+    assert_eq!(driver.hosts[&10].successors.map(|id| id.value), [20, 40, 50]);
+    assert!(driver.hosts[&10].pending_request.is_some());
+    assert_eq!(driver.history.len(), 4);
+
+    // The same request delivered again produces a current reply.
+    assert!(matches!(
+        driver.step(successor, Event::Deliver { sent_index: 0 }).unwrap(),
         Outcome::Applied { sent_index: Some(4) }
     ));
-    assert_eq!(driver.hosts[&10].successors.map(|id| id.value), [20, 30, 40]);
+    assert!(matches!(
+        driver.step(owner, Event::Deliver { sent_index: 4 }).unwrap(),
+        Outcome::Applied { sent_index: Some(5) }
+    ));
+    assert!(driver.hosts[&10].pending_request.is_none());
+    assert_eq!(driver.hosts[&10].successors.map(|id| id.value), [20, 40, 50]);
 }
 
 fn stabilize_and_drain(driver: &mut LocalDriver, member: HostID) {
@@ -390,4 +406,214 @@ fn late_first_notification_from_departed_sender_can_break_an_ideal_ring() {
     }
     assert_eq!(driver.hosts[&10].predecessor.value, departing.value);
     assert!(!driver.hosts[&departing.value].is_live);
+}
+
+/// Drives a reachable seven-member ring and leaves node 0 with its pre-insert
+/// list while the other members have converged around the inserted 5, 6, 7.
+fn stale_origin_ring() -> LocalDriver {
+    let mut driver = LocalDriver::bootstrap();
+    let [zero, five, six, seven, ten, twenty, thirty] = [0, 5, 6, 7, 10, 20, 30].map(HostID::new);
+    driver.step(five, Event::Register).unwrap();
+    assert!(matches!(
+        driver.step(five, Event::Join { contact: zero }).unwrap(),
+        Outcome::Applied { sent_index: None }
+    ));
+    for _ in 0..3 {
+        for member in [zero, five, ten, twenty, thirty] {
+            stabilize_and_drain(&mut driver, member);
+        }
+    }
+    for (id, contact) in [(six, five), (seven, six)] {
+        driver.step(id, Event::Register).unwrap();
+        assert!(matches!(
+            driver.step(id, Event::Join { contact }).unwrap(),
+            Outcome::Applied { sent_index: None }
+        ));
+    }
+    for _ in 0..3 {
+        for member in [five, six, seven, ten, twenty, thirty] {
+            stabilize_and_drain(&mut driver, member);
+        }
+    }
+    assert_eq!(driver.hosts[&0].successors.map(|id| id.value), [5, 10, 20]);
+    assert_eq!(driver.hosts[&5].successors.map(|id| id.value), [6, 7, 10]);
+    assert_eq!(driver.hosts[&6].successors.map(|id| id.value), [7, 10, 20]);
+    assert_eq!(driver.hosts[&7].successors.map(|id| id.value), [10, 20, 30]);
+    driver
+}
+
+/// Zave's principal predicate over the executable state.
+fn is_principal(driver: &LocalDriver, candidate: HostID) -> bool {
+    driver.hosts.get(&candidate.value).is_some_and(|host| host.is_live)
+        && driver.hosts.values().filter(|host| host.is_live).all(|host| {
+            let list: Vec<HostID> = std::iter::once(host.id).chain(host.successors).collect();
+            (0..list.len() - 1).all(|i| !between_exec(list[i], candidate, list[i + 1]))
+        })
+}
+
+/// Both conjuncts of Zave's invariant, evaluated on the driver's host map.
+fn assert_ring_invariant(driver: &LocalDriver) {
+    for host in driver.hosts.values().filter(|host| host.is_live) {
+        assert!(
+            host.successors
+                .iter()
+                .any(|id| driver.hosts.get(&id.value).is_some_and(|peer| peer.is_live)),
+            "live member {} lost every live successor",
+            host.id.value,
+        );
+    }
+    let principals = driver
+        .hosts
+        .values()
+        .filter(|host| host.is_live)
+        .map(|host| host.id)
+        .filter(|id| is_principal(driver, *id))
+        .count();
+    assert!(principals >= R + 1, "only {principals} principals");
+}
+
+/// Starts a stabilization and records the sender's reply without delivering it.
+fn delayed_reply(driver: &mut LocalDriver, origin: HostID, sender: HostID) -> (usize, usize) {
+    let request = driver.history.len();
+    assert!(matches!(
+        driver.step(origin, Event::Stabilize).unwrap(),
+        Outcome::Applied { sent_index: Some(index) } if index == request
+    ));
+    assert!(matches!(
+        driver.step(sender, Event::Deliver { sent_index: request }).unwrap(),
+        Outcome::Applied { sent_index: Some(index) } if index == request + 1
+    ));
+    (request, request + 1)
+}
+
+#[test]
+fn obsolete_successor_reply_after_sender_changes_its_list_is_a_stutter() {
+    let [zero, five, six] = [0, 5, 6].map(HostID::new);
+    let mut driver = stale_origin_ring();
+    assert_ring_invariant(&driver);
+
+    let request_id = driver.hosts[&zero.value].next_request_id;
+    let (request, reply) = delayed_reply(&mut driver, zero, five);
+    assert!(matches!(
+        driver.history[reply].msg,
+        Message::StabilizeFromSuccessorReply { request_id: id, succ_list, .. }
+            if id == request_id && succ_list.map(|id| id.value) == [6, 7, 10]
+    ));
+
+    // 6 fails, then 5 rotates away from it: [6, 7, 10] becomes [7, 10, 11].
+    assert!(matches!(
+        driver.step(six, Event::Fail).unwrap(),
+        Outcome::Applied { sent_index: None }
+    ));
+    let retry_id = driver.hosts[&five.value].next_request_id;
+    assert!(matches!(
+        driver.step(five, Event::Stabilize).unwrap(),
+        Outcome::Applied { sent_index: Some(_) }
+    ));
+    assert!(matches!(
+        driver.step(five, Event::Timeout { request_id: retry_id }).unwrap(),
+        Outcome::Applied { sent_index: Some(_) }
+    ));
+    assert_eq!(driver.hosts[&five.value].successors.map(|id| id.value), [7, 10, 11]);
+
+    let history = driver.history.len();
+    assert!(matches!(
+        driver.step(zero, Event::Deliver { sent_index: reply }).unwrap(),
+        Outcome::Discarded(DiscardReason::ObsoleteStabilizationReply)
+    ));
+    assert_eq!(driver.hosts[&zero.value].successors.map(|id| id.value), [5, 10, 20]);
+    assert_eq!(driver.history.len(), history);
+    assert_ring_invariant(&driver);
+
+    // The original request still yields a fresh reply for the same request id.
+    assert!(matches!(
+        driver.step(five, Event::Deliver { sent_index: request }).unwrap(),
+        Outcome::Applied { sent_index: Some(index) } if index == history
+    ));
+    assert!(matches!(
+        driver.history[history].msg,
+        Message::StabilizeFromSuccessorReply { request_id: id, succ_list, .. }
+            if id == request_id && succ_list.map(|id| id.value) == [7, 10, 11]
+    ));
+    assert!(matches!(
+        driver.step(zero, Event::Deliver { sent_index: history }).unwrap(),
+        Outcome::Applied { sent_index: Some(_) }
+    ));
+    assert!(driver.hosts[&zero.value].pending_request.is_none());
+    assert_eq!(driver.hosts[&zero.value].successors.map(|id| id.value), [5, 7, 10]);
+    assert_ring_invariant(&driver);
+
+    assert!(matches!(
+        driver.step(zero, Event::Stabilize).unwrap(),
+        Outcome::Applied { sent_index: Some(_) }
+    ));
+    assert_ring_invariant(&driver);
+}
+
+#[test]
+fn obsolete_successor_reply_from_a_failed_sender_is_a_stutter() {
+    let [zero, five, six, seven] = [0, 5, 6, 7].map(HostID::new);
+    let mut driver = stale_origin_ring();
+    let request_id = driver.hosts[&zero.value].next_request_id;
+    let (request, reply) = delayed_reply(&mut driver, zero, five);
+
+    // The reply is in flight while the entire tail of its snapshot fails.
+    for id in [seven, six, five] {
+        assert!(matches!(
+            driver.step(id, Event::Fail).unwrap(),
+            Outcome::Applied { sent_index: None }
+        ));
+    }
+    let history = driver.history.len();
+    assert!(matches!(
+        driver.step(zero, Event::Deliver { sent_index: reply }).unwrap(),
+        Outcome::Discarded(DiscardReason::ObsoleteStabilizationReply)
+    ));
+    assert_eq!(driver.hosts[&zero.value].successors.map(|id| id.value), [5, 10, 20]);
+    assert_eq!(driver.history.len(), history);
+    assert_ring_invariant(&driver);
+
+    // A failed sender cannot answer the redelivered request.
+    assert!(matches!(
+        driver.step(five, Event::Deliver { sent_index: request }).unwrap(),
+        Outcome::Ignored
+    ));
+    assert_eq!(driver.history.len(), history);
+
+    // The timeout drops the dead head, asks 10, and the fresh reply completes it.
+    assert!(matches!(
+        driver.step(zero, Event::Timeout { request_id }).unwrap(),
+        Outcome::Applied { sent_index: Some(index) } if index == history
+    ));
+    assert_eq!(driver.hosts[&zero.value].successors.map(|id| id.value), [10, 20, 21]);
+    assert!(driver.hosts[&zero.value].pending_request.is_some());
+    assert_ring_invariant(&driver);
+
+    assert!(matches!(
+        driver.step(HostID::new(10), Event::Deliver { sent_index: history }).unwrap(),
+        Outcome::Applied { sent_index: Some(index) } if index == history + 1
+    ));
+    assert!(matches!(
+        driver.step(zero, Event::Deliver { sent_index: history + 1 }).unwrap(),
+        Outcome::Applied { sent_index: Some(_) }
+    ));
+    // 10's predecessor (7) is between 0 and 10, so 0 asks 7 next; 7 has
+    // failed, and the timeout turns that into a rectify trigger.
+    let follow_up = match driver.hosts[&zero.value].pending_request {
+        Some((peer, Message::StabilizeFromPredecessorReq { request_id })) => {
+            assert_eq!(peer.value, 7);
+            request_id
+        }
+        _ => panic!("expected a predecessor follow-up after adopting 10"),
+    };
+    assert!(matches!(
+        driver.step(zero, Event::Timeout { request_id: follow_up }).unwrap(),
+        Outcome::Applied { sent_index: Some(_) }
+    ));
+    assert!(driver.hosts[&zero.value].pending_request.is_none());
+    assert_ring_invariant(&driver);
+    assert!(matches!(
+        driver.step(zero, Event::Stabilize).unwrap(),
+        Outcome::Applied { sent_index: Some(_) }
+    ));
 }

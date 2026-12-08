@@ -46,11 +46,21 @@ impl Packet {
         (self.src, self.dst)
     }
 
-    pub(crate) closed spec fn stabilization_reply(self) -> Option<(HostID, Seq<HostID>)> {
+    pub(crate) open spec fn stabilization_reply(self) -> Option<(HostID, Seq<HostID>)> {
         match self.msg {
             Message::StabilizeFromSuccessorReply { succ_list, .. }
             | Message::StabilizeFromPredecessorReply { succ_list, .. } => Some((self.src, succ_list)),
             _ => None,
+        }
+    }
+
+    pub(crate) open spec fn carries_current_stabilization_list(
+        self, hosts: Map<HostID, HostState>,
+    ) -> bool {
+        match self.stabilization_reply() {
+            Some((peer, snapshot)) => hosts.contains_key(peer) && hosts.index(peer).is_live()
+                && hosts.index(peer).successors() == snapshot,
+            None => true,
         }
     }
 
@@ -89,6 +99,7 @@ pub(crate) ghost enum HostAction {
     Timeout,
     HandlePacket { packet: Packet },
     DiscardStaleReply { packet: Packet },
+    DiscardObsoleteStabilizationReply { packet: Packet },
     DiscardDuplicateRectifyTrigger { packet: Packet },
 }
 
@@ -96,13 +107,15 @@ impl HostAction {
     pub(crate) open spec fn received_packet(self) -> Option<Packet> {
         match self {
             Self::HandlePacket { packet } | Self::DiscardStaleReply { packet }
+                | Self::DiscardObsoleteStabilizationReply { packet }
                 | Self::DiscardDuplicateRectifyTrigger { packet } => Some(packet),
             _ => None,
         }
     }
 
     pub(crate) open spec fn is_discard(self) -> bool {
-        self is DiscardStaleReply || self is DiscardDuplicateRectifyTrigger
+        self is DiscardStaleReply || self is DiscardObsoleteStabilizationReply
+            || self is DiscardDuplicateRectifyTrigger
     }
 }
 
@@ -552,6 +565,11 @@ impl HostState {
             },
             HostAction::DiscardStaleReply { packet } => {
                 self.eq(prev) && sent.is_none() && prev.is_stale_reply(packet)
+            },
+            HostAction::DiscardObsoleteStabilizationReply { packet } => {
+                self.eq(prev) && sent.is_none() && prev.is_live && packet.dst == prev.id
+                    && packet.stabilization_reply().is_some() && !prev.is_stale_reply(packet)
+                    && !packet.carries_current_stabilization_list(hosts_before)
             },
             HostAction::DiscardDuplicateRectifyTrigger { packet } => {
                 self.eq(prev) && sent.is_none() && prev.is_live && packet.dst == prev.id

@@ -152,10 +152,20 @@ impl SpecExecution {
                 }
                 handled
             },
-            _ => {
-                assert(action is DiscardStaleReply);
-                assert(action.received_packet() == Some(packet));
+            HostAction::DiscardStaleReply { packet: received } => {
+                assert(received == packet);
                 new.stale_reply_is_not_rectify_trigger(&old, before, packet, sent);
+                assert(false);
+                0
+            },
+            HostAction::DiscardObsoleteStabilizationReply { packet: received } => {
+                assert(received == packet);
+                assert(packet.stabilization_reply().is_some());
+                assert(packet.rectify_trigger().is_none());
+                assert(false);
+                0
+            },
+            _ => {
                 assert(false);
                 0
             },
