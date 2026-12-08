@@ -7,7 +7,9 @@
 //! guarantee from bootstrap. Bounded maintenance and ring preservation
 //! require separate evidence about a run.
 
-use super::{routing::LookupStep, CounterExhausted, Delivery, DiscardReason, HostState, LookupStatus, Packet};
+use super::{
+    routing::LookupStep, CounterExhausted, Delivery, DiscardReason, HostState, LookupStatus, Packet,
+};
 use crate::{
     hosts::R,
     ring::{between_exec, HostID},
@@ -15,6 +17,8 @@ use crate::{
 };
 use std::collections::HashMap;
 use vstd::prelude::*;
+
+mod routing;
 
 #[cfg(test)]
 mod tests;
@@ -27,15 +31,16 @@ pub(crate) mod progress;
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    driver_contract::{
-        commits_host_action, records_network_action,
-    },
+    driver_contract::{commits_host_action, records_network_action},
     refinement::{
         executes, executes_delivery, model_hosts, model_packet, refines_delivery, refines_step,
     },
 };
 #[cfg(verus_keep_ghost)]
-use crate::{hosts::HostAction, ring::{between, M}};
+use crate::{
+    hosts::HostAction,
+    ring::{between, M},
+};
 #[cfg(verus_keep_ghost)]
 use proofs::{
     history_can_deliver, model_history, model_history_empty, model_history_push, model_hosts_insert,
@@ -109,6 +114,7 @@ impl LocalDriver {
         ensures
             driver.model().init(),
             driver.model().is_ideal(),
+            driver.has_valid_registered_keys(),
             driver.actions().len() == 0,
             driver.valid_provenance(),
             driver.valid_trace(),

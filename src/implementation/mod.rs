@@ -27,8 +27,8 @@ use crate::hosts;
 use proofs::local_failure_matches_checks;
 #[cfg(verus_keep_ghost)]
 use refinement::{
-    executes, executes_delivery, local_failure, model_hosts, model_triggers, packet_transition, refines_delivery,
-    refines_step, timer_transition, trigger_membership,
+    executes, executes_delivery, local_failure, model_hosts, model_triggers, packet_transition,
+    refines_delivery, refines_step, timer_transition, trigger_membership,
 };
 
 verus! {

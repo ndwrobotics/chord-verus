@@ -1,9 +1,9 @@
 //! Ideal ring states and the eventual convergence claim.
 
-mod rectification;
 mod neighbors;
-mod successor_lists;
 mod progress;
+mod rectification;
+mod successor_lists;
 
 pub(crate) use progress::MaintenanceWindow;
 

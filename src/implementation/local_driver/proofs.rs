@@ -5,7 +5,9 @@ use crate::{
     hosts::{self, HostAction, R},
     implementation::{
         driver_contract::{commits_host_action, records_network_action, refine_driver_step},
-        refinement::{discard_reason, local_failure, model_hosts, packet_transition, timer_transition},
+        refinement::{
+            discard_reason, local_failure, model_hosts, packet_transition, timer_transition,
+        },
         CounterExhausted, DiscardReason, HostState, Packet,
     },
     ring::HostID,

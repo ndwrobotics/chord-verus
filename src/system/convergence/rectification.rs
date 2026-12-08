@@ -20,7 +20,10 @@
 //! on the current predecessor query.
 
 use super::{MaintenanceWindow, SpecExecution, SystemAction};
-use crate::{hosts::{HostAction, Packet}, ring::HostID};
+use crate::{
+    hosts::{HostAction, Packet},
+    ring::HostID,
+};
 use vstd::prelude::*;
 
 verus! {

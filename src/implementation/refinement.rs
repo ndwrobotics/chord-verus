@@ -1,6 +1,9 @@
 //! Abstraction from executable host state and packets to the protocol model.
 
-use super::{CounterExhausted, Delivery, DiscardReason, EventResult, HostState, Message, Packet, TRIGGER_ID_SPACE};
+use super::{
+    CounterExhausted, Delivery, DiscardReason, EventResult, HostState, Message, Packet,
+    TRIGGER_ID_SPACE,
+};
 use crate::{hosts, ring::HostID};
 use vstd::prelude::*;
 

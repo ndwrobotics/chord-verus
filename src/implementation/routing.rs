@@ -1,8 +1,8 @@
 //! Host transitions for successor lookup.
 
-use super::{CounterExhausted, EventResult, HostState, Message, Packet};
 #[cfg(verus_keep_ghost)]
 use super::refinement::{executes, refines_step};
+use super::{CounterExhausted, EventResult, HostState, Message, Packet};
 #[cfg(verus_keep_ghost)]
 use crate::hosts::{self, routing::owner_on_edge, HostAction};
 #[cfg(verus_keep_ghost)]

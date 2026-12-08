@@ -195,7 +195,10 @@ impl Incoming {
 
 fn send(address: SocketAddr, packet: Packet) -> io::Result<()> {
     let frame = wire::encode(packet).ok_or_else(|| {
-        io::Error::new(ErrorKind::InvalidData, "packet has no TCP wire representation")
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "packet has no TCP wire representation",
+        )
     })?;
     let mut stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
