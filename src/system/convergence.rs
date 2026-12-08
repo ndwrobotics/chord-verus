@@ -4,6 +4,7 @@ mod rectification;
 mod neighbors;
 mod successor_lists;
 mod progress;
+mod routing;
 
 pub(crate) use progress::MaintenanceWindow;
 
@@ -49,6 +50,58 @@ impl SpecState {
                 && (forall |s: HostID| #[trigger] successors.contains(s) ==> self.is_member(s))
                 && successors[1..] == self.host_states.index(first_successor_id).successors()[..R - 1]
         }
+    }
+
+    /// Four live members with clockwise neighbor lists are already ideal.
+    pub(crate) proof fn ideal_four_node_ring(self, a: HostID, b: HostID, c: HostID, d: HostID)
+        requires
+            a.value < b.value < c.value < d.value,
+            self.host_states.dom() == set![a, b, c, d],
+            self.is_member(a), self.is_member(b), self.is_member(c), self.is_member(d),
+            self.host_states.index(a).successors() == seq![b, c, d],
+            self.host_states.index(b).successors() == seq![c, d, a],
+            self.host_states.index(c).successors() == seq![d, a, b],
+            self.host_states.index(d).successors() == seq![a, b, c],
+            self.host_states.index(a).predecessor() == d,
+            self.host_states.index(b).predecessor() == a,
+            self.host_states.index(c).predecessor() == b,
+            self.host_states.index(d).predecessor() == c,
+        ensures self.is_ideal(),
+    {
+        broadcast use vstd::map::group_map_lemmas;
+        broadcast use vstd::seq::group_seq_axioms;
+        broadcast use vstd::set::group_set_lemmas;
+
+        assert forall |member: HostID| #[trigger] self.is_member(member)
+            implies self.has_correct_neighbors(member) by {
+            assert(member == a || member == b || member == c || member == d);
+            let (successor, predecessor) = self.neighbors(member);
+            assert forall |other: HostID| self.is_member(other) implies
+                !(#[trigger] between(member, other, successor))
+                && !(#[trigger] between(predecessor, other, member)) by {
+                assert(other == a || other == b || other == c || other == d);
+            };
+        };
+        assert(self.is_ideal()) by {
+            assert forall |member: HostID| self.is_member(member) implies ({
+                let list = self.host_states.index(member).successors();
+                list.len() == R
+                    && self.has_correct_neighbors(member)
+                    && (forall |id: HostID| #[trigger] list.contains(id) ==> self.is_member(id))
+                    && list[1..] == self.host_states.index(list[0]).successors()[..R - 1]
+            }) by {
+                assert(member == a || member == b || member == c || member == d);
+                let list = self.host_states.index(member).successors();
+                assert(list[1..] =~= self.host_states.index(list[0]).successors()[..R - 1]);
+            };
+        };
+    }
+
+    /// An ideal ring exposes a live first successor that skips no live member.
+    pub(crate) proof fn ideal_first_successor(self, member: HostID)
+        requires self.is_ideal(), self.is_member(member),
+        ensures self.is_immediate_successor(member, self.first_successor(member)),
+    {
     }
 
     proof fn ordered_reciprocal_neighbors_are_correct(self, member: HostID)

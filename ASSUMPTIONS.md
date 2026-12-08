@@ -98,3 +98,19 @@ For `N` live nodes and `R` successor entries, the deadline is `(4(R - 1) + 4(2N�
 The caller must bound successful starts, packet dispatch, and retirement of requests to dead peers using those host clocks. Packet timing starts at the post-send state and uses the recipient's clock, so it covers both transport availability and service. Old notifications from departed senders must stop entering rectification once the recipient has taken `H` calls since the start of stable membership. Indexed delivery and the verified handlers permit schedules that violate these policies. [LocalDriver timing premises](src/implementation/local_driver/progress.rs) · [Scheduler and packet history](src/implementation/local_driver.rs)
 
 `LocalDriver::stabilize_within_deadline` applies to a recorded execution that extends through the deadline and meets the safety and timing premises. Every recorded snapshot from the returned stabilization point through the final snapshot is ideal. The proof extends the final snapshot with ghost stutters to reuse the protocol theorem. Those stutters supply neither host calls nor maintenance events, and the timing premises only use windows within the observed trace. A concrete scheduler or deployment must establish the premises for its own execution. [LocalDriver liveness theorem](src/implementation/local_driver/progress.rs) · [Trace projection](src/implementation/local_driver/proofs.rs)
+
+## Ideal-snapshot routing
+
+A key is a `HostID` position. Its owner is the first live member encountered
+clockwise starting at the key, including the key itself when it is a member.
+Lookup starts at a live member in an ideal snapshot. Correct first successors
+let each hop either identify the owner or move strictly closer to the key.
+
+`LocalDriver::snapshot_router` requires an ideal snapshot with registered
+keys in the identifier space. Bootstrap establishes both conditions. Each finger at index `i` is the owner of the member's position plus
+`2^i` modulo `2^63`. The router borrows the driver for its lifetime, so
+ordinary Rust borrowing prevents any maintenance or membership change while
+that cache is in use. After maintenance, callers can build a new cache when the
+snapshot is ideal again. The checked hop bound uses the number of registered
+positions and assumes no distribution of IDs.
+[Snapshot routing](src/implementation/local_driver/routing.rs)

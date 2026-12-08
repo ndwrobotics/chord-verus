@@ -271,9 +271,25 @@ fn assert_ideal_ring(driver: &LocalDriver, ordered_members: &[u64]) {
     }
 }
 
+fn assert_key_owner(driver: &LocalDriver, start: u64, key: u64, expected: u64) {
+    let start = HostID::new(start);
+    let key = HostID::new(key);
+    let router = driver.snapshot_router();
+    assert_eq!(
+        driver.lookup(start, key).map(|owner| owner.value),
+        Some(expected),
+    );
+    assert_eq!(
+        router.lookup(start, key).map(|owner| owner.value),
+        Some(expected),
+    );
+}
+
 #[test]
 fn bounded_service_repairs_the_ring_after_join_and_failure() {
     let mut driver = LocalDriver::bootstrap();
+    assert_key_owner(&driver, 30, 5, 10);
+    assert_key_owner(&driver, 30, 10, 10);
     let [contact, joining, departing] = [0, 5, 10].map(HostID::new);
     driver.step(joining, Event::Register).unwrap();
     assert!(matches!(
@@ -288,6 +304,8 @@ fn bounded_service_repairs_the_ring_after_join_and_failure() {
         }
     }
     assert_ideal_ring(&driver, &joined);
+    assert_key_owner(&driver, 30, 5, 5);
+    assert_key_owner(&driver, 30, 10, 10);
     assert!(matches!(
         driver.step(departing, Event::Fail).unwrap(),
         Outcome::Applied { sent_index: None }
@@ -303,6 +321,7 @@ fn bounded_service_repairs_the_ring_after_join_and_failure() {
         }
     }
     assert_ideal_ring(&driver, &remaining);
+    assert_key_owner(&driver, 30, 10, 20);
 }
 
 #[test]

@@ -66,6 +66,12 @@ A Verus model of Chord ring maintenance, written in Rust.
   [LocalDriver safety](src/implementation/local_driver/proofs.rs) ·
   [LocalDriver liveness](src/implementation/local_driver/progress.rs) ·
   [Clock and service assumptions](ASSUMPTIONS.md#localdriver-clocks-and-liveness)
+- On an ideal `LocalDriver` snapshot, Verus checks that the successor walk
+  and cached finger routing return the same unique key owner. The router
+  scans fingers in descending index order, checks clockwise progress, and
+  bounds the number of hops by the number of registered positions. The cache
+  borrows the driver for the duration of use.
+  [Snapshot routing](src/implementation/local_driver/routing.rs)
 - Verus checks that each successful TCP loop iteration returns one ghost
   step record, either a host action or a stutter, and retains send-occurrence
   witnesses through its queues.

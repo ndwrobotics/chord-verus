@@ -16,6 +16,8 @@ use crate::{
 use std::collections::HashMap;
 use vstd::prelude::*;
 
+mod routing;
+
 #[cfg(test)]
 mod tests;
 
@@ -101,6 +103,8 @@ impl LocalDriver {
     pub(crate) fn bootstrap() -> (driver: Self)
         ensures
             driver.model().init(),
+            driver.model().is_ideal(),
+            driver.has_valid_registered_keys(),
             driver.actions().len() == 0,
             driver.valid_provenance(),
             driver.valid_trace(),
@@ -145,6 +149,11 @@ impl LocalDriver {
             assert(state.host_states.index(c).successors() =~= seq![d, a, b]);
             assert(state.host_states.index(d).successors() =~= seq![a, b, c]);
             state.init_four_node_ring(a, b, c, d);
+            assert(state.host_states.index(a).predecessor() == d);
+            assert(state.host_states.index(b).predecessor() == a);
+            assert(state.host_states.index(c).predecessor() == b);
+            assert(state.host_states.index(d).predecessor() == c);
+            state.ideal_four_node_ring(a, b, c, d);
         }
         driver
     }
