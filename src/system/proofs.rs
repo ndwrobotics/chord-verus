@@ -18,6 +18,7 @@ proof fn bootstrap_initializes_request_state(state: SpecState, id: HostID)
 
 impl SpecState {
     /// Four live nodes with clockwise successor lists form a valid bootstrap ring.
+    #[verifier::rlimit(30)]
     pub(crate) proof fn init_four_node_ring(self, a: HostID, b: HostID, c: HostID, d: HostID)
         requires
             a.value < b.value < c.value < d.value,

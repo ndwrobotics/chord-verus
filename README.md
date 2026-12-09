@@ -21,12 +21,13 @@ implementation gaps.
   non-join steps when list-changing stabilization replies carry the current
   successor list of a live peer. [Preservation proof](src/system/preservation.rs)
 - Verus checks that rectification installs only live predecessors once
-  pre-stability notifications from departed senders and their pending queries
-  have drained. [Rectification proof](src/system/convergence/rectification.rs)
+  pre-stability notifications expire under the packet-age bound and pending
+  queries from departed senders finish. [Rectification proof](src/system/convergence/rectification.rs)
 - Verus checks that a valid execution satisfying the invariant preservation
   premises reaches and stays in an ideal state within `(8N² + 12) × G`
   global steps after membership stabilizes, for `N` live nodes, when maintenance
-  is bounded by `G` global steps through that deadline. The proof establishes
+  is bounded by `G` global steps through that deadline and every packet
+  dispatch is within `G` global steps of its original send. The proof establishes
   live first successors, correct first successors and predecessors, and then
   correct successor-list tails. [Convergence proof](src/system/convergence.rs) ·
   [Preservation and progress premises](ASSUMPTIONS.md#execution-traces-for-convergence)
@@ -34,7 +35,9 @@ implementation gaps.
   initialization satisfies Zave's invariant and six corollaries, assuming
   join preservation and current list-changing replies. With those safety
   premises, `N` stable live members, a host maintenance budget of `H` calls,
-  and scheduling skew `S`, the driver reaches an ideal state within
+  and scheduling skew `S`, assume the recorded trace meets the local timing
+  premises and each dispatch is at most `N � S � H` calls after its send. The
+  driver then reaches an ideal state within
   `(8N² + 12) × N × S × H` driver calls after membership stabilizes. The
   liveness theorem applies through the end of a recorded run that reaches the
   deadline.
@@ -150,7 +153,7 @@ connects those checked contracts and theorems to the intended Chord deployment.
   theorem additionally requires list-changing stabilization replies to carry
   the sender's current list while the sender is live. The convergence theorem
   also requires stable membership and bounded packet dispatch, stabilization,
-  timeout retirement, and expiry of old notifications from departed senders. [TCP assumptions](ASSUMPTIONS.md#tcp-deployment) ·
+  timeout retirement, and packet age. [TCP assumptions](ASSUMPTIONS.md#tcp-deployment) ·
   [Reply freshness](ASSUMPTIONS.md#non-join-preservation-and-stabilization-replies) ·
   [Maintenance assumptions](ASSUMPTIONS.md#bounded-maintenance)
 

@@ -285,7 +285,7 @@ fn rectify_timeout_can_replace_a_dead_predecessor_outside_the_arc() {
 }
 
 #[test]
-fn rectify_triggers_survive_rejoin_and_allow_out_of_order_delivery() {
+fn rectification_replay_after_rejoin_uses_a_fresh_request_id() {
     let [sender, owner, successor] = [5, 10, 20].map(HostID::new);
     let host = HostState::new(owner, [20, 30, 40].map(HostID::new), sender);
     let contact = HostState::new(sender, [20, 30, 40].map(HostID::new), successor);
@@ -300,7 +300,7 @@ fn rectify_triggers_survive_rejoin_and_allow_out_of_order_delivery() {
     let (busy, _) = host.receive(trigger(9)).unwrap().expect_handled();
     assert!(matches!(
         busy.receive(trigger(9)).unwrap(),
-        Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
+        Delivery::Ignored
     ));
     assert!(matches!(
         busy.receive(trigger(7)).unwrap(),
@@ -309,17 +309,13 @@ fn rectify_triggers_survive_rejoin_and_allow_out_of_order_delivery() {
 
     let failed = busy.fail(&hosts).unwrap();
     let rejoined = failed.join(&hosts, sender).unwrap();
-    assert!(matches!(
-        rejoined.receive(trigger(9)).unwrap(),
-        Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
-    ));
-    let (waiting, query) = rejoined.receive(trigger(7)).unwrap().expect_handled();
+    let (waiting, query) = rejoined.receive(trigger(9)).unwrap().expect_handled();
     assert!(matches!(
         query.unwrap().msg,
         Message::RectifyRequest { request_id: 1, .. }
     ));
     assert!(matches!(
         waiting.receive(trigger(7)).unwrap(),
-        Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger)
+        Delivery::Ignored
     ));
 }

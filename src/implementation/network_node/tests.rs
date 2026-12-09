@@ -39,15 +39,22 @@ fn exchanges_stabilization_and_rectification_over_tcp() {
     let mut nodes = [first, second, third, fourth];
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !nodes.iter().all(|node| {
-        node.host.next_request_id >= 4 && !node.host.handled_rectify_triggers.is_empty()
-    }) {
+    let mut started_rectification = [false; BOOTSTRAP_NODES];
+    while !nodes
+        .iter()
+        .zip(started_rectification)
+        .all(|(node, started)| node.host.next_request_id >= 4 && started)
+    {
         assert!(
             Instant::now() < deadline,
             "every node should complete TCP maintenance"
         );
-        for node in &mut nodes {
+        for (node, started) in nodes.iter_mut().zip(&mut started_rectification) {
             node.step().0.unwrap();
+            *started |= matches!(
+                node.host.pending_request,
+                Some((_, Message::RectifyRequest { .. }))
+            );
         }
         thread::sleep(Duration::from_millis(2));
     }

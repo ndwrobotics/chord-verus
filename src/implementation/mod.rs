@@ -27,8 +27,8 @@ use crate::hosts;
 use proofs::local_failure_matches_checks;
 #[cfg(verus_keep_ghost)]
 use refinement::{
-    executes, executes_delivery, local_failure, model_hosts, model_triggers, packet_transition,
-    refines_delivery, refines_step, timer_transition, trigger_membership,
+    executes, executes_delivery, local_failure, model_hosts, packet_transition, refines_delivery,
+    refines_step, timer_transition,
 };
 
 verus! {
@@ -69,7 +69,6 @@ type EventResult = Result<Option<(HostState, Option<Packet>)>, CounterExhausted>
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DiscardReason {
     StaleReply,
-    DuplicateRectifyTrigger,
 }
 
 pub(crate) enum Delivery {
@@ -89,16 +88,6 @@ pub struct HostState {
     pub(crate) next_request_id: u64,
     pub(crate) lookup: LookupStatus,
     pub(crate) next_lookup_id: u64,
-    /// The high and low halves of each key hold the sender and notification ID.
-    pub(crate) handled_rectify_triggers: HashMap<u128, ()>,
-}
-
-pub(crate) const TRIGGER_ID_SPACE: u128 = 0x1_0000_0000_0000_0000;
-
-fn trigger_key(sender: HostID, trigger_id: u64) -> (key: u128)
-    ensures key as int == sender.value as int * TRIGGER_ID_SPACE as int + trigger_id as int,
-{
-    sender.value as u128 * TRIGGER_ID_SPACE + trigger_id as u128
 }
 
 impl HostState {
@@ -122,7 +111,6 @@ impl HostState {
             use_type_invariant(third);
             assert(successors@ =~= seq![first, second, third]);
         }
-        broadcast use Set::lemma_map_contains;
         Self {
             id,
             is_live: true,
@@ -132,7 +120,6 @@ impl HostState {
             next_request_id: 0,
             lookup: LookupStatus::Idle,
             next_lookup_id: 0,
-            handled_rectify_triggers: HashMap::new(),
         }
     }
 
@@ -149,10 +136,7 @@ impl HostState {
     fn copy_state(&self) -> (copy: Self)
         ensures copy.refine() == self.refine(),
     {
-        Self {
-            handled_rectify_triggers: self.handled_rectify_triggers.clone(),
-            ..*self
-        }
+        Self { ..*self }
     }
 
     /// Joins using the contact's state before this transition.
@@ -346,16 +330,6 @@ impl HostState {
         }
     }
 
-    fn has_handled_trigger(&self, sender: HostID, trigger_id: u64) -> (handled: bool)
-        ensures handled == self.refine().handled_rectify_trigger((sender, trigger_id as nat)),
-    {
-        let key = trigger_key(sender, trigger_id);
-        proof {
-            trigger_membership(self.handled_rectify_triggers@.dom(), key, sender, trigger_id);
-        }
-        self.handled_rectify_triggers.contains_key(&key)
-    }
-
     pub(crate) fn receive(&self, packet: Packet) -> (result: Result<Delivery, CounterExhausted>)
         ensures
             executes_delivery(result, self.refine(), packet.model()),
@@ -367,11 +341,6 @@ impl HostState {
         }
         if self.is_stale_reply(packet) {
             return Ok(Delivery::Discarded(DiscardReason::StaleReply));
-        }
-        if let Message::RectifyTrigger { trigger_id } = packet.msg {
-            if self.has_handled_trigger(packet.src, trigger_id) {
-                return Ok(Delivery::Discarded(DiscardReason::DuplicateRectifyTrigger));
-            }
         }
         match self.handle_packet(packet) {
             Ok(Some((next, sent))) => Ok(Delivery::Handled(next, sent)),
@@ -422,22 +391,12 @@ impl HostState {
                 };
                 return next.send_rectify_trigger(src);
             },
-            Message::RectifyTrigger { trigger_id } => {
-                if self.pending_request.is_some() || self.has_handled_trigger(src, trigger_id) {
+            Message::RectifyTrigger { .. } => {
+                if self.pending_request.is_some() {
                     return Ok(None);
                 }
-                let key = trigger_key(src, trigger_id);
                 let query = Message::RectifyRequest { request_id: self.next_request_id, candidate: src };
-                let dst = self.predecessor;
-                let mut next = self.copy_state();
-                let ghost before = next.refine();
-                let ghost keys = next.handled_rectify_triggers@.dom();
-                next.handled_rectify_triggers.insert(key, ());
-                proof {
-                    assert(before.handled_rectify_triggers == model_triggers(keys));
-                    next.prove_recorded_trigger(before, src, trigger_id, keys, key);
-                }
-                return next.send_request(dst, query);
+                return self.copy_state().send_request(self.predecessor, query);
             },
             Message::RectifyRequest { request_id, candidate } => {
                 Message::RectifyResponse { request_id, candidate }

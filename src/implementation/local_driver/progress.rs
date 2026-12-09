@@ -102,15 +102,6 @@ impl LocalDriver {
             ==> exists |at: nat| from < at <= until && #[trigger] execution.request_retired(id, from, at)
     }
 
-    pub(crate) closed spec fn local_notification_expiry(&self, timing: LocalTiming) -> bool {
-        let execution = self.padded_protocol();
-        forall |at: nat| match #[trigger] execution.handled_notification_from_departed_host(timing.stable_from, at) {
-            Some((id, origin)) => timing.stable_from <= at < self.actions().len()
-                && self.host_budget_elapsed(timing, id, timing.stable_from, at) ==> timing.stable_from <= origin,
-            None => true,
-        }
-    }
-
     proof fn host_clock_growth(&self, id: HostID, from: nat, until: nat)
         requires from <= until,
         ensures self.host_clock(id, from) <= self.host_clock(id, until),
@@ -157,7 +148,8 @@ impl LocalDriver {
             execution.is_valid(), execution.membership_stable_from(timing.stable_from),
             self.maintenance_window(timing).gap > 0,
             self.bounded_schedule(timing), self.local_starts(timing),
-            self.local_dispatch(timing), self.local_dead_requests(timing), self.local_notification_expiry(timing),
+            self.local_dispatch(timing), self.local_dead_requests(timing),
+            self.padded_protocol().bounded_packet_age(self.maintenance_window(timing).gap),
         ensures execution.bounded_maintenance(self.maintenance_window(timing)),
     {
         let window = self.maintenance_window(timing);
@@ -189,20 +181,6 @@ impl LocalDriver {
                 assert(self.host_budget_elapsed(timing, id, from, from + window.gap));
             };
         };
-        assert(execution.old_notifications_expire(window)) by {
-            assert forall |at: nat| window.stable_from + window.gap <= at
-                && (#[trigger] execution.handled_notification_from_departed_host(window.stable_from, at)).is_some()
-                implies window.stable_from
-                    <= execution.handled_notification_from_departed_host(window.stable_from, at).unwrap().1 by {
-                let (recipient, _) = execution.handled_notification_from_departed_host(window.stable_from, at).unwrap();
-                assert(at < window.end);
-                execution.handled_notification_recipient_is_live(window.stable_from, at);
-                execution.same_membership_at(window.stable_from, window.stable_from, at);
-                self.scheduled_host_advances(timing, recipient, window.stable_from, timing.host_steps);
-                self.host_clock_growth(recipient, window.stable_from + window.gap, at);
-                assert(self.host_budget_elapsed(timing, recipient, window.stable_from, at));
-            };
-        };
     }
 
     pub(crate) open spec fn stabilization_deadline(&self, timing: LocalTiming) -> nat {
@@ -219,7 +197,8 @@ impl LocalDriver {
             self.stable_membership(timing.stable_from),
             self.maintenance_window(timing).gap > 0, self.stabilization_deadline(timing) <= self.actions().len(),
             self.bounded_schedule(timing), self.local_starts(timing),
-            self.local_dispatch(timing), self.local_dead_requests(timing), self.local_notification_expiry(timing),
+            self.local_dispatch(timing), self.local_dead_requests(timing),
+            self.padded_protocol().bounded_packet_age(self.maintenance_window(timing).gap),
         ensures
             timing.stable_from <= finished <= self.stabilization_deadline(timing),
             forall |t: nat| finished <= t <= self.actions().len()

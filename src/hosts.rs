@@ -96,20 +96,18 @@ pub(crate) ghost enum HostAction {
     Timeout,
     HandlePacket { packet: Packet },
     DiscardStaleReply { packet: Packet },
-    DiscardDuplicateRectifyTrigger { packet: Packet },
 }
 
 impl HostAction {
     pub(crate) open spec fn received_packet(self) -> Option<Packet> {
         match self {
-            Self::HandlePacket { packet } | Self::DiscardStaleReply { packet }
-                | Self::DiscardDuplicateRectifyTrigger { packet } => Some(packet),
+            Self::HandlePacket { packet } | Self::DiscardStaleReply { packet } => Some(packet),
             _ => None,
         }
     }
 
     pub(crate) open spec fn is_discard(self) -> bool {
-        self is DiscardStaleReply || self is DiscardDuplicateRectifyTrigger
+        self is DiscardStaleReply
     }
 }
 
@@ -125,9 +123,6 @@ pub struct HostState {
     pub(crate) next_request_id: nat,
     pub(crate) lookup: LookupStatus,
     pub(crate) next_lookup_id: nat,
-    /// Sender and trigger ID for every notification that started rectification here.
-    /// Keeping the full history across failure and rejoin allows out-of-order delivery.
-    pub(crate) handled_rectify_triggers: Set<(HostID, nat)>,
 }
 
 pub(crate) enum LookupStatus {
@@ -186,10 +181,6 @@ impl HostState {
         }
     }
 
-    pub(crate) open spec fn handled_rectify_trigger(&self, trigger: (HostID, nat)) -> bool {
-        self.handled_rectify_triggers.contains(trigger)
-    }
-
     /// The candidate installed by a valid host action, if it performs a rectify assignment.
     pub(crate) closed spec fn rectify_installation(&self, action: HostAction) -> Option<HostID> {
         match self.pending_rectify_candidate() {
@@ -235,7 +226,6 @@ impl HostState {
     pub(crate) open spec fn has_initial_request_state(&self) -> bool {
         self.pending_request.is_none() && self.next_request_id == 0
             && self.lookup is Idle && self.next_lookup_id == 0
-            && self.handled_rectify_triggers.is_empty()
     }
 
     pub(crate) closed spec fn pending_stabilization_is_closer(&self) -> bool {
@@ -422,17 +412,10 @@ impl HostState {
         &self,
         candidate: HostID,
         dst: HostID,
-        trigger_id: nat,
     ) -> Option<(Self, Option<Packet>)> {
-        let trigger = (candidate, trigger_id);
         if self.is_live && dst == self.id && self.pending_request.is_none()
-            && !self.handled_rectify_trigger(trigger)
         {
-            let next = Self {
-                handled_rectify_triggers: self.handled_rectify_triggers.insert(trigger),
-                ..*self
-            };
-            Some(next.send_request(
+            Some(self.send_request(
                 self.predecessor,
                 Message::RectifyRequest { request_id: self.next_request_id, candidate },
             ))
@@ -564,8 +547,8 @@ impl HostState {
                     prev.stabilize_from_predecessor_update(src, dst, request_id, succ_list)
                         == Some((*self, sent))
                 },
-                Message::RectifyTrigger { trigger_id } => {
-                    prev.rectification_request(src, dst, trigger_id) == Some((*self, sent))
+                Message::RectifyTrigger { .. } => {
+                    prev.rectification_request(src, dst) == Some((*self, sent))
                 },
                 Message::RectifyRequest { request_id, candidate } => {
                     self.eq(prev) && sent.is_some()
@@ -579,11 +562,6 @@ impl HostState {
             },
             HostAction::DiscardStaleReply { packet } => {
                 self.eq(prev) && sent.is_none() && prev.is_stale_reply(packet)
-            },
-            HostAction::DiscardDuplicateRectifyTrigger { packet } => {
-                self.eq(prev) && sent.is_none() && prev.is_live && packet.dst == prev.id
-                    && (packet.rectify_trigger() matches Some(trigger)
-                        && prev.handled_rectify_trigger(trigger))
             },
         }
     }
