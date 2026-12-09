@@ -1,7 +1,7 @@
 //! Bounded maintenance on a finite observation window.
 
 use super::{SpecExecution, SystemAction};
-use crate::{hosts::HostAction, ring::HostID};
+use crate::ring::HostID;
 use vstd::prelude::*;
 
 verus! {
@@ -35,41 +35,6 @@ impl SpecExecution {
             != self.trace(from).host_states.index(id).pending_request
     }
 
-    /// The recipient and send edge of a handled notification whose sender is
-    /// absent at `stable_from`.
-    pub(crate) open spec fn handled_notification_from_departed_host(
-        self, stable_from: nat, at: nat,
-    ) -> Option<(HostID, nat)> {
-        match (self.actions)(at) {
-            SystemAction::Host {
-                id, action: HostAction::HandlePacket { packet }, received_from: Some(origin), ..
-            } if packet.rectify_trigger().is_some()
-                && !self.trace(stable_from).is_member(packet.rectify_trigger().unwrap().0) => Some((id, origin)),
-            _ => None,
-        }
-    }
-
-    pub(crate) proof fn handled_notification_recipient_is_live(
-        self, stable_from: nat, at: nat,
-    )
-        requires
-            self.valid_step_at(at),
-            self.handled_notification_from_departed_host(stable_from, at).is_some(),
-        ensures self.trace(at).is_member(
-            self.handled_notification_from_departed_host(stable_from, at).unwrap().0,
-        ),
-    {
-        if let SystemAction::Host { id, action: HostAction::HandlePacket { packet }, sent, .. }
-            = (self.actions)(at)
-        {
-            let before = self.trace(at).host_states;
-            let after = self.trace(at + 1).host_states;
-            assert(after.index(id).step_with_action(
-                &before.index(id), before, HostAction::HandlePacket { packet }, sent,
-            ));
-        }
-    }
-
     /// Windows are half-open in edges. State `end` is observable.
     pub(crate) open spec fn bounded_starts(self, window: MaintenanceWindow) -> bool {
         forall |id: HostID, from: nat| window.stable_from <= from
@@ -93,17 +58,15 @@ impl SpecExecution {
             ==> exists |at: nat| from < at <= from + window.gap && #[trigger] self.request_retired(id, from, at)
     }
 
-    /// Old notifications from departed senders can no longer start rectification
-    /// once the first window has elapsed. Duplicate discards remain permitted.
-    pub(crate) open spec fn old_notifications_expire(self, window: MaintenanceWindow) -> bool {
-        forall |at: nat| window.stable_from + window.gap <= at
-            && (#[trigger] self.handled_notification_from_departed_host(window.stable_from, at)).is_some()
-            ==> window.stable_from <= self.handled_notification_from_departed_host(window.stable_from, at).unwrap().1
+    /// Every dispatch, including a replay or discard, cites a recent send.
+    pub(crate) open spec fn bounded_packet_age(self, max_age: nat) -> bool {
+        forall |at: nat, sent: nat| #[trigger] self.dispatches_send(at, sent)
+            ==> at <= sent + max_age
     }
 
     pub(crate) open spec fn bounded_maintenance(self, window: MaintenanceWindow) -> bool {
         window.gap > 0 && self.bounded_starts(window) && self.bounded_dispatch(window)
-            && self.bounded_dead_requests(window) && self.old_notifications_expire(window)
+            && self.bounded_dead_requests(window) && self.bounded_packet_age(window.gap)
     }
 }
 

@@ -106,9 +106,11 @@ fn driver_applies_rectification_without_appending_to_history() {
         driver
             .step(owner, Event::Deliver { sent_index: 2 })
             .unwrap(),
-        Outcome::Discarded(DiscardReason::DuplicateRectifyTrigger)
+        Outcome::Applied {
+            sent_index: Some(5)
+        }
     ));
-    assert_eq!(driver.history.len(), 5);
+    assert_eq!(driver.history.len(), 6);
 }
 
 #[test]

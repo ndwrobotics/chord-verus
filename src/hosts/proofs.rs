@@ -47,38 +47,6 @@ impl HostState {
     {
     }
 
-    pub(crate) proof fn host_action_keeps_handled_rectify_trigger(
-        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
-        trigger: (HostID, nat),
-    )
-        requires self.step_with_action(prev, hosts, action, sent), prev.handled_rectify_trigger(trigger),
-        ensures self.handled_rectify_trigger(trigger),
-    {
-        broadcast use vstd::set::group_set_lemmas;
-    }
-
-    pub(crate) proof fn newly_recorded_rectify_trigger(
-        &self, prev: &Self, hosts: Map<HostID, HostState>, action: HostAction, sent: Option<Packet>,
-        trigger: (HostID, nat),
-    )
-        requires
-            self.step_with_action(prev, hosts, action, sent),
-            !prev.handled_rectify_trigger(trigger), self.handled_rectify_trigger(trigger),
-        ensures action matches HostAction::HandlePacket { packet } && packet.rectify_trigger() == Some(trigger),
-    {
-        broadcast use vstd::set::group_set_lemmas;
-    }
-
-    pub(crate) proof fn discarded_rectify_trigger_was_recorded(
-        &self, prev: &Self, hosts: Map<HostID, HostState>, packet: Packet, sent: Option<Packet>,
-    )
-        requires self.step_with_action(prev, hosts, HostAction::DiscardDuplicateRectifyTrigger { packet }, sent),
-        ensures
-            packet.endpoints().1 == self.id(), packet.rectify_trigger().is_some(),
-            prev.handled_rectify_trigger(packet.rectify_trigger().unwrap()),
-    {
-    }
-
     pub(crate) proof fn stale_reply_is_not_rectify_trigger(
         &self, prev: &Self, hosts: Map<HostID, HostState>, packet: Packet, sent: Option<Packet>,
     )
@@ -95,13 +63,10 @@ impl HostState {
             packet.rectify_trigger().is_some(),
         ensures
             packet.endpoints().1 == self.id(),
-            !prev.handled_rectify_trigger(packet.rectify_trigger().unwrap()),
-            self.handled_rectify_trigger(packet.rectify_trigger().unwrap()),
             self.pending_rectify_request() == Some((
                 prev.predecessor(), prev.request_counter(), packet.endpoints().0,
             )),
     {
-        broadcast use vstd::set::group_set_lemmas;
     }
 
     pub(crate) proof fn pending_rectify_candidate_origin_step(
@@ -284,13 +249,6 @@ impl HostState {
     {
     }
 
-    pub(crate) proof fn initial_request_state_has_no_recorded_trigger(&self, trigger: (HostID, nat))
-        requires self.has_initial_request_state() || self.init(),
-        ensures !self.handled_rectify_trigger(trigger),
-    {
-        broadcast use vstd::set::group_set_lemmas;
-    }
-
     pub(crate) proof fn step_keeps_closer_pending_stabilization(
         &self, prev: &Self, hosts: Map<HostID, HostState>, received: Option<Packet>,
         sent: Option<Packet>,
@@ -387,7 +345,6 @@ proof fn join_uses_live_pre_state_contact() {
         next_request_id: 4,
         lookup: super::LookupStatus::Idle,
         next_lookup_id: 0,
-        handled_rectify_triggers: Set::empty(),
     };
     let contact_state = HostState {
         id: contact,
@@ -437,7 +394,6 @@ proof fn successor_timeout_retries_across_wraparound() {
         next_request_id: 0,
         lookup: super::LookupStatus::Idle,
         next_lookup_id: 0,
-        handled_rectify_triggers: Set::empty(),
     };
     let first_host = HostState { id: first, ..host };
     let last_host = HostState { id: last, ..host };
@@ -481,7 +437,6 @@ proof fn stabilize_from_successor_across_wraparound() {
         next_request_id: 0,
         lookup: super::LookupStatus::Idle,
         next_lookup_id: 0,
-        handled_rectify_triggers: Set::empty(),
     };
     let successor = HostState {
         id: first,
@@ -492,7 +447,6 @@ proof fn stabilize_from_successor_across_wraparound() {
         next_request_id: 0,
         lookup: super::LookupStatus::Idle,
         next_lookup_id: 0,
-        handled_rectify_triggers: Set::empty(),
     };
 
     let (waiting, sent) = host.stabilize_from_successor_req().unwrap();
@@ -572,8 +526,6 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
         predecessor.is_live,
         host.pending_request.is_none(),
         host.predecessor == predecessor.id,
-        !host.handled_rectify_trigger((candidate, 0)),
-        !host.handled_rectify_trigger((candidate, 1)),
 {
     broadcast use vstd::set::group_set_lemmas;
 
@@ -586,7 +538,6 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
     let waiting = HostState {
         pending_request: Some((request.dst, request.msg)),
         next_request_id: host.next_request_id + 1,
-        handled_rectify_triggers: host.handled_rectify_triggers.insert((candidate, 1)),
         ..host
     };
     let response = Packet {
@@ -634,12 +585,8 @@ proof fn rectify_dispatch(host: HostState, predecessor: HostState, candidate: Ho
     ));
     assert(!host.step(&host, Map::empty(), Some(trigger), None));
     assert(!predecessor.step(&predecessor, Map::empty(), Some(request), None));
-    let discard = HostAction::DiscardDuplicateRectifyTrigger { packet: trigger };
-    assert(!host.step_with_action(&host, Map::empty(), discard, None));
-    assert(waiting.step_with_action(&waiting, Map::empty(), discard, None));
-    assert(next.step_with_action(&next, Map::empty(), discard, None));
-    assert(next.rectification_request(candidate, host.id, 1).is_none());
-    assert(next.rectification_request(candidate, host.id, 0).is_some());
+    assert(waiting.rectification_request(candidate, host.id).is_none());
+    assert(next.rectification_request(candidate, host.id).is_some());
 }
 
 }
